@@ -6,6 +6,12 @@ It serves a browser UI plus a same-origin JSON API that polls each station's liv
 object, parses already-engineered measurements directly, and renders weather plus full-suite plots
 for Signal Peak and Gothic.
 
+Live repo:
+
+```text
+https://github.com/zanderalbaz/sensor-suite-live-data-demo
+```
+
 ## Highlights
 
 - Live polling of S3 `latest.csv` feeds for both stations
@@ -19,6 +25,18 @@ for Signal Peak and Gothic.
 - Docker and Docker Compose support for easy client handoff
 
 ## Quick Start
+
+Assumes the user already has access to the GitHub repo.
+
+### Clone And Run
+
+```bash
+git clone https://github.com/zanderalbaz/sensor-suite-live-data-demo.git
+cd sensor-suite-live-data-demo
+docker compose up --build
+```
+
+Open `http://127.0.0.1:8000`.
 
 ### Docker Compose
 
@@ -47,19 +65,15 @@ Open `http://127.0.0.1:8000`.
 
 ## GitHub Handoff
 
-Suggested GitHub repo name:
-
-```text
-sensor-suite-live-data-demo
-```
-
 Typical client flow:
 
 ```bash
-git clone <your-repo-url>
+git clone https://github.com/zanderalbaz/sensor-suite-live-data-demo.git
 cd sensor-suite-live-data-demo
 docker compose up --build
 ```
+
+If they are on Windows, make sure Docker Desktop is open and fully running before starting.
 
 ## Configuration
 
@@ -94,3 +108,4 @@ Defaults are already set for local development and Docker use.
 
 - The dashboard uses Plotly from a CDN.
 - The repo includes sample/local fallback CSV files for station snapshots.
+- The current remote is `origin https://github.com/zanderalbaz/sensor-suite-live-data-demo.git`.
