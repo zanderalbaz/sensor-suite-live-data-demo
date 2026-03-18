@@ -1,0 +1,280 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>RMBL Sensor Suite Weather</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Space+Grotesk:wght@400;500;700&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="styles.css" />
+    <script src="https://cdn.plot.ly/plotly-2.35.2.min.js" defer></script>
+    <script src="app.js" defer></script>
+  </head>
+  <body>
+    <div class="page-shell">
+      <header class="hero">
+        <div class="hero-copy">
+          <div class="brand-stack">
+            <img
+              class="rmbl-logo"
+              src="image.png"
+              alt="RMBL science outside logo"
+              width="258"
+              height="135"
+              decoding="async"
+            />
+
+            <div class="brand-copy">
+              <h1>RMBL Sensor Suite Weather</h1>
+              <p class="hero-text">
+                Live weather telemetry for Signal Peak and Gothic. The dashboard polls the local API,
+                pulls each station's live <span class="mono">latest.csv</span> object from S3, and
+                renders already-engineered weather and sensor channels without a transform layer.
+              </p>
+            </div>
+          </div>
+        </div>
+
+        <section class="panel hero-status">
+          <div class="status-row">
+            <span>Connection</span>
+            <strong id="connection-status" class="status-pill is-loading">Connecting</strong>
+          </div>
+          <div class="status-row">
+            <span>Rows</span>
+            <strong id="row-count">--</strong>
+          </div>
+          <div class="status-row">
+            <span>Latest Event</span>
+            <strong id="latest-event">--</strong>
+          </div>
+          <div class="status-row">
+            <span>Latest Ingest</span>
+            <strong id="last-modified">--</strong>
+          </div>
+          <div class="status-row">
+            <span>Next Poll</span>
+            <strong id="next-refresh">--</strong>
+          </div>
+        </section>
+      </header>
+
+      <section class="panel control-strip">
+        <form id="control-form" class="controls">
+          <label>
+            Environment
+            <input id="environment-input" name="environment" value="prod" />
+          </label>
+
+          <label>
+            Station
+            <select id="station-input" name="station">
+              <option value="rut241-station-001" selected>Signal Peak</option>
+              <option value="rut241-station-002">Gothic</option>
+            </select>
+          </label>
+
+          <label>
+            Poll Rate
+            <select id="poll-interval-input" name="pollInterval">
+              <option value="15000">15 sec</option>
+              <option value="30000" selected>30 sec</option>
+              <option value="60000">60 sec</option>
+            </select>
+          </label>
+
+          <label>
+            Window
+            <select id="window-input" name="window">
+              <option value="all" selected>Full Day</option>
+              <option value="120">Last 120 Rows</option>
+              <option value="60">Last 60 Rows</option>
+              <option value="30">Last 30 Rows</option>
+            </select>
+          </label>
+
+          <label>
+            Time Adjuster
+            <select id="utc-offset-input" name="utcOffset"></select>
+          </label>
+
+          <div class="control-actions">
+            <button type="submit" class="action-button is-primary">Apply</button>
+            <button type="button" id="refresh-button" class="action-button">Refresh Now</button>
+            <button type="button" id="pause-button" class="action-button">Pause Polling</button>
+          </div>
+        </form>
+
+        <div class="control-note">
+          The server fetches each station's live <span class="mono">latest.csv</span> object on every
+          poll and only falls back to the bundled local CSV files if S3 is unavailable. All displayed
+          timestamps follow the selected UTC offset, which defaults to <span class="mono">UTC-06:00</span>.
+        </div>
+      </section>
+
+      <section id="status-bar" class="status-bar"></section>
+
+      <section class="tab-strip" aria-label="Dashboard views">
+        <button type="button" class="tab-button is-active" data-tab-target="weather">Weather</button>
+        <button type="button" class="tab-button" data-tab-target="full">Full Suite</button>
+      </section>
+
+      <section id="weather-view" class="view-panel is-active">
+        <section id="weather-metric-cards" class="metric-grid"></section>
+
+        <section class="chart-grid">
+          <article class="panel chart-panel chart-panel-wide">
+            <header class="panel-header">
+              <div>
+                <p class="panel-kicker">Weather</p>
+                <h2>Shortwave Snapshot</h2>
+              </div>
+            </header>
+            <div id="weather-shortwave-chart" class="chart"></div>
+          </article>
+
+          <article class="panel chart-panel">
+            <header class="panel-header">
+              <div>
+                <p class="panel-kicker">Weather</p>
+                <h2>Temperature and Humidity</h2>
+              </div>
+            </header>
+            <div id="weather-atmosphere-chart" class="chart"></div>
+          </article>
+
+          <article class="panel chart-panel">
+            <header class="panel-header">
+              <div>
+                <p class="panel-kicker">Weather</p>
+                <h2>Pressure Trend</h2>
+              </div>
+            </header>
+            <div id="weather-pressure-chart" class="chart"></div>
+          </article>
+
+          <article class="panel chart-panel chart-panel-wide">
+            <header class="panel-header">
+              <div>
+                <p class="panel-kicker">Weather</p>
+                <h2>Wind Speed and Direction</h2>
+              </div>
+            </header>
+            <div id="weather-wind-chart" class="chart"></div>
+          </article>
+
+          <article class="panel chart-panel chart-panel-wide">
+            <header class="panel-header">
+              <div>
+                <p class="panel-kicker">Weather</p>
+                <h2>Longwave</h2>
+              </div>
+            </header>
+            <div id="weather-longwave-chart" class="chart"></div>
+          </article>
+        </section>
+      </section>
+
+      <section id="full-view" class="view-panel">
+        <section id="full-metric-cards" class="metric-grid"></section>
+
+        <section class="chart-grid">
+          <article class="panel chart-panel chart-panel-wide">
+            <header class="panel-header">
+              <div>
+                <p class="panel-kicker">Radiation</p>
+                <h2>Shortwave Pack Output</h2>
+              </div>
+            </header>
+            <div id="shortwave-chart" class="chart"></div>
+          </article>
+
+          <article class="panel chart-panel">
+            <header class="panel-header">
+              <div>
+                <p class="panel-kicker">Atmosphere</p>
+                <h2>Temperature and Humidity</h2>
+              </div>
+            </header>
+            <div id="atmosphere-chart" class="chart"></div>
+          </article>
+
+          <article class="panel chart-panel">
+            <header class="panel-header">
+              <div>
+                <p class="panel-kicker">Pressure</p>
+                <h2>Pressure Trend</h2>
+              </div>
+            </header>
+            <div id="pressure-chart" class="chart"></div>
+          </article>
+
+          <article class="panel chart-panel">
+            <header class="panel-header">
+              <div>
+                <p class="panel-kicker">Tilt</p>
+                <h2>Inclinometer</h2>
+              </div>
+            </header>
+            <div id="tilt-chart" class="chart"></div>
+          </article>
+
+          <article class="panel chart-panel">
+            <header class="panel-header">
+              <div>
+                <p class="panel-kicker">Snow</p>
+                <h2>Snow Depth Delta</h2>
+              </div>
+            </header>
+            <div id="snow-chart" class="chart"></div>
+          </article>
+
+          <article class="panel chart-panel">
+            <header class="panel-header">
+              <div>
+                <p class="panel-kicker">Wind</p>
+                <h2>Wind Direction and Speed</h2>
+              </div>
+            </header>
+            <div id="wind-chart" class="chart"></div>
+          </article>
+
+          <article class="panel chart-panel">
+            <header class="panel-header">
+              <div>
+                <p class="panel-kicker">Longwave</p>
+                <h2>Longwave Channels</h2>
+              </div>
+            </header>
+            <div id="longwave-chart" class="chart"></div>
+          </article>
+        </section>
+
+        <section class="panel notes-panel">
+          <header class="panel-header">
+            <div>
+              <p class="panel-kicker">Notes</p>
+              <h2>Profile Assumptions</h2>
+            </div>
+          </header>
+          <ul id="assumption-list" class="assumption-list"></ul>
+        </section>
+      </section>
+
+      <footer class="footer">
+        <div>
+          <span class="footer-label">Source Feeds</span>
+          <code id="source-files" class="footer-value">--</code>
+        </div>
+        <div>
+          <span class="footer-label">Selected Station</span>
+          <code id="station-name" class="footer-value">--</code>
+        </div>
+      </footer>
+    </div>
+  </body>
+</html>

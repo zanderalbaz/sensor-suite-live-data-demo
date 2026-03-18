@@ -1,0 +1,13 @@
+name: sensor-suite-live-data-demo
+
+services:
+  dashboard:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      RMBL_HOST: 0.0.0.0
+      RMBL_PORT: 8000
+      RMBL_ENVIRONMENT: prod
+      RMBL_STATION: rut241-station-001
+      RMBL_POLL_INTERVAL_SECONDS: 30
