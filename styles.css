@@ -182,8 +182,12 @@ body::before {
 .controls {
   display: grid;
   gap: 16px;
-  grid-template-columns: repeat(6, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
   align-items: end;
+}
+
+.controls > * {
+  min-width: 0;
 }
 
 .controls label {
@@ -213,9 +217,17 @@ body::before {
   outline-offset: 2px;
 }
 
+.controls input:disabled,
+.controls select:disabled {
+  opacity: 0.58;
+  cursor: not-allowed;
+  background: rgba(255, 249, 243, 0.72);
+}
+
 .control-actions {
   display: grid;
   gap: 10px;
+  min-width: 0;
 }
 
 .action-button {
@@ -419,7 +431,7 @@ body::before {
   }
 
   .controls {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
   }
 }
 

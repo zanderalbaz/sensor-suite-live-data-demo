@@ -2,9 +2,9 @@
 
 RMBL Sensor Suite Weather is a lightweight live-data dashboard for RMBL station telemetry.
 
-It serves a browser UI plus a same-origin JSON API that polls each station's live S3 `latest.csv`
-object, parses already-engineered measurements directly, and renders weather plus full-suite plots
-for Signal Peak and Gothic.
+It serves a browser UI plus a same-origin JSON API that polls each station's UTC-partitioned daily
+telemetry CSVs from S3, parses already-engineered measurements directly, and renders weather plus
+full-suite plots for Signal Peak and Gothic.
 
 Live repo:
 
@@ -14,14 +14,17 @@ https://github.com/zanderalbaz/sensor-suite-live-data-demo
 
 ## Highlights
 
-- Live polling of S3 `latest.csv` feeds for both stations
+- Live polling of UTC-dated S3 telemetry files for both stations
 - Friendly station mapping:
   - `rut241-station-001` = `Signal Peak`
   - `rut241-station-002` = `Gothic`
 - Weather and Full Suite tabs
 - Plots for shortwave, longwave, temperature, humidity, pressure, wind, inclinometer, and snow depth
 - Client-side UTC offset selector for local time viewing
-- Local CSV fallback if a live S3 request fails
+- Time-range presets plus custom start/end filtering
+- Historical windows pull the matching daily objects using the pattern
+  `station-name=.../year=YYYY/month=MM/day=DD/telemetry_YYYY-MM-DD.csv`
+- The `Year to Date` preset fetches from January 1 of the current UTC year through now
 - Docker and Docker Compose support for easy client handoff
 
 ## Quick Start
@@ -89,11 +92,12 @@ Defaults are already set for local development and Docker use.
 
 ## Data Behavior
 
-- The server polls each station's live S3 `latest.csv` object on every request.
+- The server polls UTC-dated S3 telemetry objects on every request.
+- Wider ranges fetch the full set of daily files needed to cover the selected UTC window.
 - CSV values are treated as already-engineered measurements.
 - `debug_json` is merged into each row so optional fields like `SW2_*` stay available.
 - `-9999` sentinel values are treated as missing data.
-- If a live fetch fails, the bundled local snapshot files are used as fallback.
+- There is no local CSV fallback; the dashboard only uses the live S3 feed.
 
 ## Project Files
 
@@ -107,5 +111,4 @@ Defaults are already set for local development and Docker use.
 ## Notes
 
 - The dashboard uses Plotly from a CDN.
-- The repo includes sample/local fallback CSV files for station snapshots.
 - The current remote is `origin https://github.com/zanderalbaz/sensor-suite-live-data-demo.git`.

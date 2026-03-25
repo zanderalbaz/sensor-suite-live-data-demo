@@ -61,7 +61,38 @@ const BRAND_SOFT = "#65594f";
 const BRAND_GRID = "rgba(36, 29, 23, 0.09)";
 const BRAND_PANEL_TINT = "rgba(255, 249, 243, 0.45)";
 const DEFAULT_UTC_OFFSET = "-06:00";
+const DEFAULT_RANGE_PRESET = "24h";
+const DEFAULT_CHART_AVERAGE = "raw";
 const MONTH_LABELS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const RANGE_PRESET_DURATIONS_MS = {
+  "6h": 6 * 60 * 60 * 1000,
+  "24h": 24 * 60 * 60 * 1000,
+  "72h": 72 * 60 * 60 * 1000,
+  "7d": 7 * 24 * 60 * 60 * 1000,
+  "30d": 30 * 24 * 60 * 60 * 1000,
+};
+const CHART_AVERAGE_WINDOWS_MS = {
+  raw: 0,
+  "5m": 5 * 60 * 1000,
+  "15m": 15 * 60 * 1000,
+  "30m": 30 * 60 * 1000,
+  "1h": 60 * 60 * 1000,
+  "3h": 3 * 60 * 60 * 1000,
+  "6h": 6 * 60 * 60 * 1000,
+};
+const CHART_AVERAGE_LABELS = {
+  raw: "Raw",
+  "5m": "5 minute",
+  "15m": "15 minute",
+  "30m": "30 minute",
+  "1h": "1 hour",
+  "3h": "3 hour",
+  "6h": "6 hour",
+};
+const ANGLE_METRIC_KEYS = new Set(["WindDirection"]);
+const TRACE_GAP_FACTOR = 8;
+const MIN_TRACE_GAP_MS = 15 * 60 * 1000;
+const MAX_TRACE_GAP_MS = 6 * 60 * 60 * 1000;
 
 const UNIT_LABELS = {
   "W/m2": "W/m²",
@@ -75,7 +106,7 @@ const UNIT_LABELS = {
 
 const state = {
   payload: null,
-  pollIntervalMs: 30000,
+  pollIntervalMs: 5 * 60 * 1000,
   timerId: null,
   countdownId: null,
   nextRefreshAt: null,
@@ -85,7 +116,10 @@ const state = {
   controls: {
     environment: "prod",
     station: "rut241-station-001",
-    window: "all",
+    rangePreset: DEFAULT_RANGE_PRESET,
+    chartAverage: DEFAULT_CHART_AVERAGE,
+    customStartUtc: "",
+    customEndUtc: "",
     utcOffset: DEFAULT_UTC_OFFSET,
   },
 };
@@ -95,7 +129,10 @@ const elements = {
   environmentInput: document.getElementById("environment-input"),
   stationInput: document.getElementById("station-input"),
   pollIntervalInput: document.getElementById("poll-interval-input"),
-  windowInput: document.getElementById("window-input"),
+  rangePresetInput: document.getElementById("range-preset-input"),
+  chartAverageInput: document.getElementById("chart-average-input"),
+  rangeStartInput: document.getElementById("range-start-input"),
+  rangeEndInput: document.getElementById("range-end-input"),
   utcOffsetInput: document.getElementById("utc-offset-input"),
   refreshButton: document.getElementById("refresh-button"),
   pauseButton: document.getElementById("pause-button"),
@@ -127,12 +164,23 @@ const elements = {
   longwaveChart: document.getElementById("longwave-chart"),
 };
 
+const hasRangeControls = Boolean(elements.rangePresetInput && elements.rangeStartInput && elements.rangeEndInput);
+const hasUtcOffsetControl = Boolean(elements.utcOffsetInput);
+
 function metricMap(metrics = []) {
   return Object.fromEntries(metrics.map((metric) => [metric.key, metric]));
 }
 
 function unitLabel(unit) {
   return UNIT_LABELS[unit] || unit || "";
+}
+
+function chartAverageWindowMs(value = state.controls.chartAverage) {
+  return CHART_AVERAGE_WINDOWS_MS[value] ?? 0;
+}
+
+function chartAverageLabel(value = state.controls.chartAverage) {
+  return CHART_AVERAGE_LABELS[value] || CHART_AVERAGE_LABELS.raw;
 }
 
 function formatValue(metric, value) {
@@ -183,15 +231,245 @@ function formatTimestamp(value) {
   return `${month} ${day}, ${year}, ${hour}:${minute}:${second} ${utcOffsetLabel(state.controls.utcOffset)}`;
 }
 
+function utcDateToIsoString(date) {
+  return date ? date.toISOString().replace(".000Z", "Z") : "";
+}
+
+function formatDateTimeLocalInputValue(value) {
+  const date = offsetDate(value, state.controls.utcOffset);
+  if (!date) {
+    return "";
+  }
+
+  const year = date.getUTCFullYear();
+  const month = String(date.getUTCMonth() + 1).padStart(2, "0");
+  const day = String(date.getUTCDate()).padStart(2, "0");
+  const hour = String(date.getUTCHours()).padStart(2, "0");
+  const minute = String(date.getUTCMinutes()).padStart(2, "0");
+  return `${year}-${month}-${day}T${hour}:${minute}`;
+}
+
+function localDateTimeInputToUtc(value) {
+  if (!value) {
+    return "";
+  }
+
+  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})$/.exec(value);
+  if (!match) {
+    return "";
+  }
+
+  const [, year, month, day, hour, minute] = match;
+  const baseUtcMs = Date.UTC(
+    Number.parseInt(year, 10),
+    Number.parseInt(month, 10) - 1,
+    Number.parseInt(day, 10),
+    Number.parseInt(hour, 10),
+    Number.parseInt(minute, 10)
+  );
+  const adjustedUtcMs = baseUtcMs - utcOffsetToMinutes(state.controls.utcOffset) * 60_000;
+  return utcDateToIsoString(new Date(adjustedUtcMs));
+}
+
+function startOfUtcYear(date = new Date()) {
+  return new Date(Date.UTC(date.getUTCFullYear(), 0, 1, 0, 0, 0));
+}
+
+function resolvedFetchBounds(preset = state.controls.rangePreset) {
+  const now = new Date();
+
+  if (preset === "all") {
+    return { start: startOfUtcYear(now), end: now };
+  }
+
+  if (preset === "custom") {
+    let start = state.controls.customStartUtc ? new Date(state.controls.customStartUtc) : null;
+    let end = state.controls.customEndUtc ? new Date(state.controls.customEndUtc) : null;
+
+    if (start && Number.isNaN(start.getTime())) {
+      start = null;
+    }
+    if (end && Number.isNaN(end.getTime())) {
+      end = null;
+    }
+
+    if (start && end && end < start) {
+      [start, end] = [end, start];
+    }
+    if (!start && end) {
+      start = new Date(Date.UTC(end.getUTCFullYear(), end.getUTCMonth(), end.getUTCDate(), 0, 0, 0));
+    }
+    if (start && !end) {
+      end = now;
+    }
+
+    return { start, end };
+  }
+
+  const durationMs = RANGE_PRESET_DURATIONS_MS[preset];
+  if (!durationMs) {
+    return { start: null, end: now };
+  }
+
+  return {
+    start: new Date(now.getTime() - durationMs),
+    end: now,
+  };
+}
+
+function rangeBoundsForPreset(rows = [], preset = state.controls.rangePreset) {
+  if (preset === "all") {
+    return { start: null, end: null };
+  }
+
+  return resolvedFetchBounds(preset);
+}
+
 function getVisibleRows(rows = []) {
-  if (state.controls.window === "all") {
+  const { start, end } = rangeBoundsForPreset(rows);
+  if (!start && !end) {
     return rows;
   }
-  const count = Number.parseInt(state.controls.window, 10);
-  if (!Number.isFinite(count) || count <= 0) {
-    return rows;
+
+  return rows.filter((row) => {
+    const rowDate = new Date(row.event_timestamp_utc);
+    if (Number.isNaN(rowDate.getTime())) {
+      return false;
+    }
+    if (start && rowDate < start) {
+      return false;
+    }
+    if (end && rowDate > end) {
+      return false;
+    }
+    return true;
+  });
+}
+
+function createMetricAccumulator(metricKey) {
+  if (ANGLE_METRIC_KEYS.has(metricKey)) {
+    return { count: 0, sumSin: 0, sumCos: 0 };
   }
-  return rows.slice(-count);
+  return { count: 0, sum: 0 };
+}
+
+function addMetricAccumulatorSample(metricKey, accumulator, value) {
+  if (ANGLE_METRIC_KEYS.has(metricKey)) {
+    const radians = (value * Math.PI) / 180;
+    accumulator.sumSin += Math.sin(radians);
+    accumulator.sumCos += Math.cos(radians);
+    accumulator.count += 1;
+    return;
+  }
+
+  accumulator.sum += value;
+  accumulator.count += 1;
+}
+
+function finalizeMetricAccumulator(metricKey, accumulator) {
+  if (!accumulator?.count) {
+    return null;
+  }
+
+  if (ANGLE_METRIC_KEYS.has(metricKey)) {
+    if (Math.abs(accumulator.sumSin) < 1e-9 && Math.abs(accumulator.sumCos) < 1e-9) {
+      return null;
+    }
+
+    let degrees = (Math.atan2(accumulator.sumSin, accumulator.sumCos) * 180) / Math.PI;
+    if (degrees < 0) {
+      degrees += 360;
+    }
+    return degrees;
+  }
+
+  return accumulator.sum / accumulator.count;
+}
+
+function getChartRows(payload) {
+  const visibleRows = getVisibleRows(payload.rows || []);
+  const windowMs = chartAverageWindowMs();
+  if (!windowMs) {
+    return visibleRows;
+  }
+
+  const buckets = new Map();
+  visibleRows.forEach((row) => {
+    const eventDate = new Date(row.event_timestamp_utc);
+    if (Number.isNaN(eventDate.getTime())) {
+      return;
+    }
+
+    const bucketStartMs = Math.floor(eventDate.getTime() / windowMs) * windowMs;
+    let bucket = buckets.get(bucketStartMs);
+    if (!bucket) {
+      bucket = {
+        bucketStartMs,
+        event_timestamp_utc: row.event_timestamp_utc,
+        ingest_timestamp_utc: row.ingest_timestamp_utc,
+        rtc_timestamp_utc: row.rtc_timestamp_utc,
+        environment: row.environment,
+        thing_name: row.thing_name,
+        station_label: row.station_label,
+        source_file: `aggregated:${state.controls.chartAverage}`,
+        derived: {},
+        raw: {},
+        sources: {},
+        metricAccumulators: {},
+      };
+      buckets.set(bucketStartMs, bucket);
+    }
+
+    if (row.event_timestamp_utc > bucket.event_timestamp_utc) {
+      bucket.event_timestamp_utc = row.event_timestamp_utc;
+      bucket.rtc_timestamp_utc = row.rtc_timestamp_utc;
+    }
+    if (row.ingest_timestamp_utc && (!bucket.ingest_timestamp_utc || row.ingest_timestamp_utc > bucket.ingest_timestamp_utc)) {
+      bucket.ingest_timestamp_utc = row.ingest_timestamp_utc;
+    }
+
+    Object.entries(row.derived || {}).forEach(([metricKey, value]) => {
+      if (value === null || value === undefined) {
+        return;
+      }
+
+      if (!bucket.metricAccumulators[metricKey]) {
+        bucket.metricAccumulators[metricKey] = createMetricAccumulator(metricKey);
+      }
+      addMetricAccumulatorSample(metricKey, bucket.metricAccumulators[metricKey], value);
+    });
+  });
+
+  return [...buckets.values()]
+    .sort((left, right) => left.bucketStartMs - right.bucketStartMs)
+    .map((bucket) => {
+      Object.entries(bucket.metricAccumulators).forEach(([metricKey, accumulator]) => {
+        bucket.derived[metricKey] = finalizeMetricAccumulator(metricKey, accumulator);
+      });
+
+      delete bucket.metricAccumulators;
+      delete bucket.bucketStartMs;
+      return bucket;
+    });
+}
+
+function buildStatusMessages(payload, chartRows = getChartRows(payload)) {
+  const messages = [];
+  const rawVisibleRows = getVisibleRows(payload.rows || []);
+
+  if (chartAverageWindowMs() && chartRows.length && rawVisibleRows.length) {
+    messages.push({
+      text: `Charts are showing ${chartAverageLabel()} mean buckets (${chartRows.length} plotted points from ${rawVisibleRows.length} raw rows). Cards still use the raw latest values.`,
+    });
+  }
+
+  return [
+    ...messages,
+    ...(payload.metadata?.warnings || []).map((text) => ({
+      level: "is-warning",
+      text,
+    })),
+  ];
 }
 
 function setConnectionStatus(mode, label) {
@@ -299,6 +577,9 @@ function plotTimestamp(value) {
 }
 
 function populateUtcOffsetOptions() {
+  if (!hasUtcOffsetControl) {
+    return;
+  }
   const requestedValue = state.controls.utcOffset || DEFAULT_UTC_OFFSET;
   const supportedOffsets = utcOffsetOptions();
   elements.utcOffsetInput.innerHTML = "";
@@ -313,43 +594,147 @@ function populateUtcOffsetOptions() {
   elements.utcOffsetInput.value = supportedOffsets.includes(requestedValue) ? requestedValue : DEFAULT_UTC_OFFSET;
 }
 
+function latestVisibleIngestTimestamp(rows = []) {
+  for (let index = rows.length - 1; index >= 0; index -= 1) {
+    if (rows[index].ingest_timestamp_utc) {
+      return rows[index].ingest_timestamp_utc;
+    }
+  }
+  return null;
+}
+
+function ensureCustomRangeFromRows(rows = [], seedPreset = "24h") {
+  if (state.controls.customStartUtc || state.controls.customEndUtc) {
+    return;
+  }
+
+  const { start, end } = rangeBoundsForPreset(rows, seedPreset);
+  if (start) {
+    state.controls.customStartUtc = utcDateToIsoString(start);
+  }
+  if (end) {
+    state.controls.customEndUtc = utcDateToIsoString(end);
+  }
+}
+
+function syncRangeInputsFromState(rows = state.payload?.rows || []) {
+  if (!hasRangeControls) {
+    return;
+  }
+  const isCustomRange = state.controls.rangePreset === "custom";
+  if (isCustomRange) {
+    ensureCustomRangeFromRows(rows);
+  }
+
+  elements.rangePresetInput.value = state.controls.rangePreset;
+  elements.rangeStartInput.disabled = !isCustomRange;
+  elements.rangeEndInput.disabled = !isCustomRange;
+  elements.rangeStartInput.value = isCustomRange ? formatDateTimeLocalInputValue(state.controls.customStartUtc) : "";
+  elements.rangeEndInput.value = isCustomRange ? formatDateTimeLocalInputValue(state.controls.customEndUtc) : "";
+}
+
+function syncCustomRangeFromInputs() {
+  if (!hasRangeControls) {
+    return;
+  }
+  state.controls.customStartUtc = localDateTimeInputToUtc(elements.rangeStartInput.value);
+  state.controls.customEndUtc = localDateTimeInputToUtc(elements.rangeEndInput.value);
+}
+
+function inferTraceGapThresholdMs(points = []) {
+  if (points.length < 2) {
+    return MIN_TRACE_GAP_MS;
+  }
+
+  const deltas = [];
+  for (let index = 1; index < points.length; index += 1) {
+    const deltaMs = points[index].timestampMs - points[index - 1].timestampMs;
+    if (deltaMs > 0) {
+      deltas.push(deltaMs);
+    }
+  }
+
+  if (!deltas.length) {
+    return MIN_TRACE_GAP_MS;
+  }
+
+  deltas.sort((left, right) => left - right);
+  const medianDeltaMs = deltas[Math.floor(deltas.length / 2)];
+  return Math.min(Math.max(medianDeltaMs * TRACE_GAP_FACTOR, MIN_TRACE_GAP_MS), MAX_TRACE_GAP_MS);
+}
+
 function buildTrace(rows, metricsByKey, key, extra = {}) {
   const metric = metricsByKey[key];
   if (!metric) {
     return null;
   }
 
-  const x = [];
-  const y = [];
-  const customdata = [];
+  const points = [];
   rows.forEach((row) => {
     const value = row.derived?.[key];
     if (value === null || value === undefined) {
       return;
     }
-    x.push(plotTimestamp(row.event_timestamp_utc));
-    y.push(value);
-    customdata.push(formatTimestamp(row.event_timestamp_utc));
+    const eventDate = new Date(row.event_timestamp_utc);
+    if (Number.isNaN(eventDate.getTime())) {
+      return;
+    }
+    points.push({
+      timestampMs: eventDate.getTime(),
+      x: plotTimestamp(row.event_timestamp_utc),
+      y: value,
+      label: formatTimestamp(row.event_timestamp_utc),
+    });
   });
 
-  if (!x.length) {
+  if (!points.length) {
     return null;
   }
 
-  return {
+  const gapThresholdMs = inferTraceGapThresholdMs(points);
+  const x = [];
+  const y = [];
+  const customdata = [];
+  let gapCount = 0;
+
+  points.forEach((point, index) => {
+    if (index > 0) {
+      const previousPoint = points[index - 1];
+      if (point.timestampMs - previousPoint.timestampMs > gapThresholdMs) {
+        x.push(null);
+        y.push(null);
+        customdata.push("");
+        gapCount += 1;
+      }
+    }
+
+    x.push(point.x);
+    y.push(point.y);
+    customdata.push(point.label);
+  });
+
+  const trace = {
     type: "scatter",
-    mode: "lines",
+    mode: gapCount ? "lines+markers" : "lines",
     name: metric.label,
     x,
     y,
+    connectgaps: false,
     line: {
       color: TRACE_COLORS[key] || "#3a86ff",
       width: 2.6,
-      shape: "spline",
-      smoothing: 0.45,
+      shape: "linear",
     },
     customdata,
     hovertemplate: `%{customdata}<br>${metric.label}: %{y:.3f} ${unitLabel(metric.unit)}<extra></extra>`,
+  };
+
+  if (gapCount) {
+    trace.marker = { size: 4, opacity: 0.72 };
+  }
+
+  return {
+    ...trace,
     ...extra,
   };
 }
@@ -419,9 +804,9 @@ function renderPlot(target, titleText, traces, layoutOptions, emptyMessage) {
   renderEmptyPlot(target, titleText, emptyMessage);
 }
 
-function renderWeatherCharts(payload) {
+function renderWeatherCharts(payload, chartRows) {
   const metricsByKey = metricMap(payload.metrics);
-  const rows = getVisibleRows(payload.rows);
+  const rows = chartRows;
 
   renderPlot(
     elements.weatherShortwaveChart,
@@ -504,9 +889,9 @@ function renderWeatherCharts(payload) {
   );
 }
 
-function renderFullCharts(payload) {
+function renderFullCharts(payload, chartRows) {
   const metricsByKey = metricMap(payload.metrics);
-  const rows = getVisibleRows(payload.rows);
+  const rows = chartRows;
 
   renderPlot(
     elements.shortwaveChart,
@@ -612,14 +997,14 @@ function renderFullCharts(payload) {
   );
 }
 
-function renderCharts(payload) {
+function renderCharts(payload, chartRows = getChartRows(payload)) {
   if (!window.Plotly) {
     updateStatusBar([{ level: "is-error", text: "Plotly failed to load, so the charts could not render." }]);
     return;
   }
 
-  renderWeatherCharts(payload);
-  renderFullCharts(payload);
+  renderWeatherCharts(payload, chartRows);
+  renderFullCharts(payload, chartRows);
 }
 
 function updateStationOptions(payload) {
@@ -645,15 +1030,17 @@ function updateStationOptions(payload) {
 
 function updateMetadata(payload) {
   const metadata = payload.metadata || {};
-  elements.rowCount.textContent = metadata.row_count ?? "--";
-  elements.latestEvent.textContent = formatTimestamp(metadata.latest_event_timestamp_utc);
-  elements.lastModified.textContent = formatTimestamp(metadata.latest_ingest_timestamp_utc);
+  const visibleRows = getVisibleRows(payload.rows || []);
+  const totalRows = payload.rows?.length ?? 0;
+  elements.rowCount.textContent =
+    visibleRows.length === totalRows ? `${visibleRows.length}` : `${visibleRows.length} / ${totalRows}`;
+  elements.latestEvent.textContent = visibleRows.length
+    ? formatTimestamp(visibleRows[visibleRows.length - 1].event_timestamp_utc)
+    : "--";
+  elements.lastModified.textContent = visibleRows.length ? formatTimestamp(latestVisibleIngestTimestamp(visibleRows)) : "--";
   elements.sourceFiles.textContent = (metadata.source_files || [])
     .filter((file) => !file.missing)
-    .map((file) => {
-      const suffix = file.source_kind === "local-fallback" ? " (fallback)" : "";
-      return `${file.name}${suffix}`;
-    })
+    .map((file) => file.name)
     .join(" | ") || "--";
   elements.stationName.textContent = metadata.station_label || "--";
 
@@ -661,12 +1048,12 @@ function updateMetadata(payload) {
     setConnectionStatus("is-live", "Live");
     return;
   }
-  if (metadata.source_mode === "mixed") {
-    setConnectionStatus("is-loading", "Mixed");
+  if (metadata.source_mode === "partial-live") {
+    setConnectionStatus("is-loading", "Partial");
     return;
   }
-  if (metadata.source_mode === "local-fallback") {
-    setConnectionStatus("is-fallback", "Fallback");
+  if (metadata.source_mode === "unavailable") {
+    setConnectionStatus("is-error", "Offline");
     return;
   }
   setConnectionStatus("is-loading", "Loading");
@@ -677,9 +1064,14 @@ function updateQueryString() {
   params.set("environment", state.controls.environment);
   params.set("station", state.controls.station);
   params.set("tab", state.activeTab);
+  params.set("range", state.controls.rangePreset);
+  params.set("chartAverage", state.controls.chartAverage);
   params.set("utcOffset", state.controls.utcOffset);
-  if (state.controls.window !== "all") {
-    params.set("window", state.controls.window);
+  if (state.controls.rangePreset === "custom" && state.controls.customStartUtc) {
+    params.set("start", state.controls.customStartUtc);
+  }
+  if (state.controls.rangePreset === "custom" && state.controls.customEndUtc) {
+    params.set("end", state.controls.customEndUtc);
   }
   const queryString = params.toString();
   history.replaceState({}, "", queryString ? `${window.location.pathname}?${queryString}` : window.location.pathname);
@@ -689,6 +1081,13 @@ function apiUrl() {
   const params = new URLSearchParams();
   params.set("environment", state.controls.environment);
   params.set("station", state.controls.station);
+  const { start, end } = resolvedFetchBounds();
+  if (start) {
+    params.set("start", utcDateToIsoString(start));
+  }
+  if (end) {
+    params.set("end", utcDateToIsoString(end));
+  }
   params.set("_", Date.now().toString());
   return `/api/telemetry?${params.toString()}`;
 }
@@ -696,9 +1095,10 @@ function apiUrl() {
 function syncControlsFromInputs() {
   state.controls.environment = elements.environmentInput.value.trim() || "prod";
   state.controls.station = elements.stationInput.value;
-  state.controls.window = elements.windowInput.value;
-  state.controls.utcOffset = elements.utcOffsetInput.value || DEFAULT_UTC_OFFSET;
-  state.pollIntervalMs = Number.parseInt(elements.pollIntervalInput.value, 10) || 30000;
+  state.controls.rangePreset = hasRangeControls ? elements.rangePresetInput.value || DEFAULT_RANGE_PRESET : DEFAULT_RANGE_PRESET;
+  state.controls.chartAverage = elements.chartAverageInput?.value || DEFAULT_CHART_AVERAGE;
+  state.controls.utcOffset = hasUtcOffsetControl ? elements.utcOffsetInput.value || DEFAULT_UTC_OFFSET : DEFAULT_UTC_OFFSET;
+  state.pollIntervalMs = Number.parseInt(elements.pollIntervalInput.value, 10) || 5 * 60 * 1000;
   updateQueryString();
 }
 
@@ -726,7 +1126,11 @@ function syncInputsFromQueryString() {
   const params = new URLSearchParams(window.location.search);
   const environment = params.get("environment");
   const station = params.get("station");
-  const windowValue = params.get("window");
+  const rangeValue = params.get("range");
+  const chartAverage = params.get("chartAverage");
+  const legacyWindowValue = params.get("window");
+  const customStartUtc = params.get("start");
+  const customEndUtc = params.get("end");
   const tab = params.get("tab");
   const utcOffset = params.get("utcOffset");
 
@@ -736,14 +1140,27 @@ function syncInputsFromQueryString() {
   if (station) {
     elements.stationInput.value = station;
   }
-  if (windowValue && [...elements.windowInput.options].some((option) => option.value === windowValue)) {
-    elements.windowInput.value = windowValue;
+  if (hasRangeControls && rangeValue && [...elements.rangePresetInput.options].some((option) => option.value === rangeValue)) {
+    state.controls.rangePreset = rangeValue;
+  } else if (legacyWindowValue === "all") {
+    state.controls.rangePreset = "all";
+  }
+  if (chartAverage && elements.chartAverageInput && [...elements.chartAverageInput.options].some((option) => option.value === chartAverage)) {
+    state.controls.chartAverage = chartAverage;
+    elements.chartAverageInput.value = chartAverage;
   }
   if (utcOffset && utcOffsetOptions().includes(utcOffset)) {
     state.controls.utcOffset = utcOffset;
   }
+  if (customStartUtc) {
+    state.controls.customStartUtc = customStartUtc;
+  }
+  if (customEndUtc) {
+    state.controls.customEndUtc = customEndUtc;
+  }
 
   populateUtcOffsetOptions();
+  syncRangeInputsFromState();
   syncControlsFromInputs();
   setActiveTab(VALID_TABS.has(tab) ? tab : "weather", false);
 }
@@ -789,17 +1206,14 @@ async function loadTelemetry({ preserveMessages = false } = {}) {
 
     updateStationOptions(payload);
     state.payload = payload;
+    syncRangeInputsFromState(payload.rows || []);
+    const chartRows = getChartRows(payload);
     renderCards(payload, elements.weatherMetricCards, WEATHER_CARD_KEYS);
     renderCards(payload, elements.fullMetricCards, FULL_CARD_KEYS);
     renderAssumptions(payload);
     updateMetadata(payload);
-    renderCharts(payload);
-
-    const warnings = (payload.metadata?.warnings || []).map((text) => ({
-      level: "is-warning",
-      text,
-    }));
-    updateStatusBar(warnings);
+    renderCharts(payload, chartRows);
+    updateStatusBar(buildStatusMessages(payload, chartRows));
   } catch (error) {
     setConnectionStatus("is-error", "Error");
     updateStatusBar([{ level: "is-error", text: error.message || "Unknown error while loading telemetry." }]);
@@ -822,29 +1236,67 @@ function initializeEvents() {
   elements.form.addEventListener("submit", (event) => {
     event.preventDefault();
     syncControlsFromInputs();
+    if (state.controls.rangePreset === "custom") {
+      syncCustomRangeFromInputs();
+    }
+    updateQueryString();
     loadTelemetry();
   });
 
   elements.refreshButton.addEventListener("click", () => {
     syncControlsFromInputs();
+    if (state.controls.rangePreset === "custom") {
+      syncCustomRangeFromInputs();
+    }
+    updateQueryString();
     loadTelemetry();
   });
 
   elements.pauseButton.addEventListener("click", togglePause);
-  elements.windowInput.addEventListener("change", () => {
-    syncControlsFromInputs();
-    if (state.payload) {
-      updateMetadata(state.payload);
-      renderCharts(state.payload);
-    }
-  });
-  elements.utcOffsetInput.addEventListener("change", () => {
-    syncControlsFromInputs();
-    if (state.payload) {
-      updateMetadata(state.payload);
-      renderCharts(state.payload);
-    }
-  });
+  if (hasRangeControls) {
+    elements.rangePresetInput.addEventListener("change", () => {
+      const previousRangePreset = state.controls.rangePreset;
+      syncControlsFromInputs();
+      if (state.controls.rangePreset === "custom") {
+        ensureCustomRangeFromRows(state.payload?.rows || [], previousRangePreset);
+      }
+      syncRangeInputsFromState(state.payload?.rows || []);
+      updateQueryString();
+      loadTelemetry({ preserveMessages: true });
+    });
+    elements.rangeStartInput.addEventListener("change", () => {
+      syncCustomRangeFromInputs();
+      updateQueryString();
+      loadTelemetry({ preserveMessages: true });
+    });
+    elements.rangeEndInput.addEventListener("change", () => {
+      syncCustomRangeFromInputs();
+      updateQueryString();
+      loadTelemetry({ preserveMessages: true });
+    });
+  }
+  if (hasUtcOffsetControl) {
+    elements.utcOffsetInput.addEventListener("change", () => {
+      syncControlsFromInputs();
+      syncRangeInputsFromState(state.payload?.rows || []);
+      if (state.payload) {
+        const chartRows = getChartRows(state.payload);
+        updateMetadata(state.payload);
+        renderCharts(state.payload, chartRows);
+        updateStatusBar(buildStatusMessages(state.payload, chartRows));
+      }
+    });
+  }
+  if (elements.chartAverageInput) {
+    elements.chartAverageInput.addEventListener("change", () => {
+      syncControlsFromInputs();
+      if (state.payload) {
+        const chartRows = getChartRows(state.payload);
+        renderCharts(state.payload, chartRows);
+        updateStatusBar(buildStatusMessages(state.payload, chartRows));
+      }
+    });
+  }
 
   elements.tabButtons.forEach((button) => {
     button.addEventListener("click", () => {

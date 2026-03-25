@@ -10,9 +10,9 @@
       href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Space+Grotesk:wght@400;500;700&display=swap"
       rel="stylesheet"
     />
-    <link rel="stylesheet" href="styles.css" />
+    <link rel="stylesheet" href="styles.css?v=20260325a" />
     <script src="https://cdn.plot.ly/plotly-2.35.2.min.js" defer></script>
-    <script src="app.js" defer></script>
+    <script src="app.js?v=20260323d" defer></script>
   </head>
   <body>
     <div class="page-shell">
@@ -32,8 +32,8 @@
               <h1>RMBL Sensor Suite Weather</h1>
               <p class="hero-text">
                 Live weather telemetry for Signal Peak and Gothic. The dashboard polls the local API,
-                pulls each station's live <span class="mono">latest.csv</span> object from S3, and
-                renders already-engineered weather and sensor channels without a transform layer.
+                loads each station's UTC-partitioned daily telemetry CSVs from S3, and renders
+                already-engineered weather and sensor channels without a transform layer.
               </p>
             </div>
           </div>
@@ -81,20 +81,46 @@
           <label>
             Poll Rate
             <select id="poll-interval-input" name="pollInterval">
-              <option value="15000">15 sec</option>
-              <option value="30000" selected>30 sec</option>
-              <option value="60000">60 sec</option>
+              <option value="60000">1 min</option>
+              <option value="300000" selected>5 min</option>
+              <option value="900000">15 min</option>
             </select>
           </label>
 
           <label>
-            Window
-            <select id="window-input" name="window">
-              <option value="all" selected>Full Day</option>
-              <option value="120">Last 120 Rows</option>
-              <option value="60">Last 60 Rows</option>
-              <option value="30">Last 30 Rows</option>
+            Data Range
+            <select id="range-preset-input" name="rangePreset">
+              <option value="6h">6 Hours</option>
+              <option value="24h" selected>24 Hours</option>
+              <option value="72h">72 Hours</option>
+              <option value="7d">7 Days</option>
+              <option value="30d">30 Days</option>
+              <option value="all">Year to Date</option>
+              <option value="custom">Custom Range</option>
             </select>
+          </label>
+
+          <label>
+            Chart Average
+            <select id="chart-average-input" name="chartAverage">
+              <option value="raw" selected>Raw</option>
+              <option value="5m">5 Min Mean</option>
+              <option value="15m">15 Min Mean</option>
+              <option value="30m">30 Min Mean</option>
+              <option value="1h">1 Hour Mean</option>
+              <option value="3h">3 Hour Mean</option>
+              <option value="6h">6 Hour Mean</option>
+            </select>
+          </label>
+
+          <label>
+            Start
+            <input id="range-start-input" name="rangeStart" type="datetime-local" />
+          </label>
+
+          <label>
+            End
+            <input id="range-end-input" name="rangeEnd" type="datetime-local" />
           </label>
 
           <label>
@@ -110,9 +136,13 @@
         </form>
 
         <div class="control-note">
-          The server fetches each station's live <span class="mono">latest.csv</span> object on every
-          poll and only falls back to the bundled local CSV files if S3 is unavailable. All displayed
-          timestamps follow the selected UTC offset, which defaults to <span class="mono">UTC-06:00</span>.
+          The server fetches UTC-dated telemetry files like
+          <span class="mono">telemetry_YYYY-MM-DD.csv</span> on every poll. Use the range presets for
+          quick daily or weekly views, or switch to
+          <span class="mono">Custom Range</span> for exact start and end timestamps. Chart averaging is
+          display-only, so the plots can use coarser time-window means while the cards still reflect
+          the raw latest values. All displayed timestamps follow the selected UTC offset, which defaults
+          to <span class="mono">UTC-06:00</span>.
         </div>
       </section>
 

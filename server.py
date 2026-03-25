@@ -6,7 +6,7 @@ import csv
 import io
 import json
 import os
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -25,11 +25,6 @@ STATION_LABELS = {
     "rut241-station-002": "Gothic",
 }
 
-LOCAL_FALLBACK_PATHS = {
-    "rut241-station-001": BASE_DIR / "latest (2).csv",
-    "rut241-station-002": BASE_DIR / "latest (3).csv",
-}
-
 
 def env_int(name: str, default: int) -> int:
     try:
@@ -42,7 +37,9 @@ DEFAULT_ENVIRONMENT = os.getenv("RMBL_ENVIRONMENT", "prod")
 DEFAULT_STATION = os.getenv("RMBL_STATION", "rut241-station-001")
 DEFAULT_HOST = os.getenv("RMBL_HOST", "127.0.0.1")
 DEFAULT_PORT = env_int("RMBL_PORT", env_int("PORT", 8000))
-DEFAULT_POLL_INTERVAL_SECONDS = env_int("RMBL_POLL_INTERVAL_SECONDS", 30)
+DEFAULT_POLL_INTERVAL_SECONDS = env_int("RMBL_POLL_INTERVAL_SECONDS", 5 * 60)
+STALE_SOURCE_THRESHOLD_SECONDS = env_int("RMBL_STALE_SOURCE_THRESHOLD_SECONDS", 30 * 60)
+MAX_RANGE_FETCH_DAYS = max(env_int("RMBL_MAX_RANGE_FETCH_DAYS", 366), 1)
 
 
 def metric_definition(
@@ -85,10 +82,42 @@ def iso_now() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
+def iso_timestamp(value: datetime | None) -> str | None:
+    if value is None:
+        return None
+    return value.astimezone(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
 def timestamp_from_epoch(epoch_seconds: float | None) -> str | None:
     if epoch_seconds is None:
         return None
     return datetime.fromtimestamp(epoch_seconds, tz=timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def parse_iso_timestamp(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
+def format_duration(total_seconds: int) -> str:
+    remaining_seconds = max(total_seconds, 0)
+    hours, remainder = divmod(remaining_seconds, 3600)
+    minutes, seconds = divmod(remainder, 60)
+
+    parts: list[str] = []
+    if hours:
+        parts.append(f"{hours}h")
+    if minutes:
+        parts.append(f"{minutes}m")
+    if seconds and not hours:
+        parts.append(f"{seconds}s")
+    if not parts:
+        parts.append("0s")
+    return " ".join(parts)
 
 
 def safe_float(value: Any) -> float | None:
@@ -116,10 +145,54 @@ def source_value_for_metric(metric: dict[str, Any], numeric_values: dict[str, fl
     return None, None
 
 
-def build_latest_object_url(environment: str, station_id: str) -> str:
-    key = f"{environment}/station-name={station_id}/latest.csv"
+def build_daily_object_key(environment: str, station_id: str, day_utc: date) -> str:
+    return (
+        f"{environment}/station-name={station_id}/year={day_utc:%Y}/month={day_utc:%m}/day={day_utc:%d}/"
+        f"telemetry_{day_utc:%Y-%m-%d}.csv"
+    )
+
+
+def build_daily_object_url(environment: str, station_id: str, day_utc: date) -> str:
+    key = build_daily_object_key(environment, station_id, day_utc)
     encoded_key = "/".join(quote(part, safe="") for part in key.split("/"))
     return f"{S3_BUCKET_BASE_URL}/{encoded_key}"
+
+
+def normalize_requested_window(
+    start_utc: datetime | None,
+    end_utc: datetime | None,
+) -> tuple[datetime, datetime, list[date], list[str]]:
+    now_utc = datetime.now(timezone.utc)
+    resolved_start = start_utc
+    resolved_end = end_utc
+    warnings: list[str] = []
+
+    if resolved_start and resolved_end and resolved_end < resolved_start:
+        resolved_start, resolved_end = resolved_end, resolved_start
+        warnings.append("Requested range end was earlier than start, so the dashboard swapped them.")
+
+    if resolved_start is None and resolved_end is None:
+        resolved_start = now_utc.replace(hour=0, minute=0, second=0, microsecond=0)
+        resolved_end = now_utc
+    elif resolved_start is None:
+        resolved_start = resolved_end.replace(hour=0, minute=0, second=0, microsecond=0)
+    elif resolved_end is None:
+        resolved_end = now_utc
+
+    requested_days = [
+        resolved_start.date() + timedelta(days=offset)
+        for offset in range((resolved_end.date() - resolved_start.date()).days + 1)
+    ]
+
+    if len(requested_days) > MAX_RANGE_FETCH_DAYS:
+        requested_days = requested_days[-MAX_RANGE_FETCH_DAYS:]
+        resolved_start = datetime.combine(requested_days[0], datetime.min.time(), tzinfo=timezone.utc)
+        warnings.append(
+            f"Requested window exceeded the {MAX_RANGE_FETCH_DAYS}-day fetch cap, so the dashboard loaded the most recent "
+            f"{MAX_RANGE_FETCH_DAYS} days instead."
+        )
+
+    return resolved_start, resolved_end, requested_days, warnings
 
 
 def parse_header_timestamp(value: str | None) -> str | None:
@@ -215,81 +288,91 @@ def parse_snapshot_text(
     }
 
 
-def parse_snapshot_file(path: Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    rows: list[dict[str, Any]] = []
-    if not path.exists():
-        return rows, {
-            "name": path.name,
-            "missing": True,
-            "source_kind": "local-fallback",
-            "source_url": None,
-            "row_count": 0,
-            "modified_at_utc": None,
-            "etag": None,
-        }
-
-    file_text = path.read_text(encoding="utf-8")
-    modified_at_utc = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc).replace(microsecond=0).isoformat().replace(
-        "+00:00", "Z"
-    )
-    return parse_snapshot_text(
-        file_text,
-        path.name,
-        source_kind="local-fallback",
-        modified_at_utc=modified_at_utc,
-    )
-
-
-def load_snapshot_rows(environment: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
+def load_snapshot_rows(
+    environment: str,
+    station_ids: list[str],
+    start_utc: datetime | None = None,
+    end_utc: datetime | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str], datetime, datetime, list[date]]:
     all_rows: list[dict[str, Any]] = []
     source_files: list[dict[str, Any]] = []
-    warnings: list[str] = []
+    resolved_start_utc, resolved_end_utc, requested_days, warnings = normalize_requested_window(start_utc, end_utc)
 
-    for station_id in sorted(STATION_LABELS):
-        object_url = build_latest_object_url(environment, station_id)
-        source_name = f"station-name={station_id}/latest.csv"
-        try:
-            csv_text, headers = fetch_live_csv_text(object_url)
-            rows, source_info = parse_snapshot_text(
-                csv_text,
-                source_name,
-                source_kind="live-s3",
-                source_url=object_url,
-                modified_at_utc=parse_header_timestamp(headers.get("Last-Modified")),
-                etag=(headers.get("ETag") or "").strip('"') or None,
-            )
-            source_files.append(source_info)
-            all_rows.extend(rows)
-        except (HTTPError, URLError, TimeoutError, OSError) as error:
-            fallback_path = LOCAL_FALLBACK_PATHS.get(station_id)
-            warnings.append(
-                f"Live fetch failed for {station_label(station_id)} ({station_id}): {error}. Trying local fallback."
-            )
-            if not fallback_path:
+    for station_id in station_ids:
+        for requested_day in requested_days:
+            object_url = build_daily_object_url(environment, station_id, requested_day)
+            source_name = build_daily_object_key(environment, station_id, requested_day)
+            try:
+                csv_text, headers = fetch_live_csv_text(object_url)
+                rows, source_info = parse_snapshot_text(
+                    csv_text,
+                    source_name,
+                    source_kind="live-s3",
+                    source_url=object_url,
+                    modified_at_utc=parse_header_timestamp(headers.get("Last-Modified")),
+                    etag=(headers.get("ETag") or "").strip('"') or None,
+                )
+                source_info["station_id"] = station_id
+                source_info["requested_day_utc"] = requested_day.isoformat()
+                source_files.append(source_info)
+                all_rows.extend(rows)
+            except HTTPError as error:
+                if error.code == 404:
+                    source_files.append(
+                        {
+                            "name": source_name,
+                            "missing": True,
+                            "missing_reason": "not-found",
+                            "source_kind": "live-s3",
+                            "source_url": object_url,
+                            "row_count": 0,
+                            "modified_at_utc": None,
+                            "etag": None,
+                            "station_id": station_id,
+                            "requested_day_utc": requested_day.isoformat(),
+                        }
+                    )
+                    continue
+                warnings.append(
+                    f"Live fetch failed for {station_label(station_id)} on {requested_day.isoformat()}: {error}."
+                )
                 source_files.append(
                     {
                         "name": source_name,
                         "missing": True,
+                        "missing_reason": "error",
                         "source_kind": "live-s3",
                         "source_url": object_url,
                         "row_count": 0,
                         "modified_at_utc": None,
                         "etag": None,
+                        "station_id": station_id,
+                        "requested_day_utc": requested_day.isoformat(),
+                        "error": str(error),
                     }
                 )
-                continue
-
-            rows, source_info = parse_snapshot_file(fallback_path)
-            source_info["requested_name"] = source_name
-            source_info["source_url"] = object_url
-            source_info["station_id"] = station_id
-            source_files.append(source_info)
-            all_rows.extend(rows)
-            if source_info["missing"]:
-                warnings.append(f"Local fallback missing for {station_label(station_id)}: {fallback_path.name}")
+            except (URLError, TimeoutError, OSError) as error:
+                warnings.append(
+                    f"Live fetch failed for {station_label(station_id)} on {requested_day.isoformat()}: {error}."
+                )
+                source_files.append(
+                    {
+                        "name": source_name,
+                        "missing": True,
+                        "missing_reason": "error",
+                        "source_kind": "live-s3",
+                        "source_url": object_url,
+                        "row_count": 0,
+                        "modified_at_utc": None,
+                        "etag": None,
+                        "station_id": station_id,
+                        "requested_day_utc": requested_day.isoformat(),
+                        "error": str(error),
+                    }
+                )
 
     all_rows.sort(key=lambda item: (item["thing_name"] or "", item["event_timestamp_utc"] or ""))
-    return all_rows, source_files, warnings
+    return all_rows, source_files, warnings, resolved_start_utc, resolved_end_utc, requested_days
 
 
 def latest_non_null(rows: list[dict[str, Any]], metric_key: str) -> float | None:
@@ -300,9 +383,32 @@ def latest_non_null(rows: list[dict[str, Any]], metric_key: str) -> float | None
     return None
 
 
-def build_payload(environment: str, station: str) -> dict[str, Any]:
-    all_rows, source_files, warnings = load_snapshot_rows(environment)
-    available_station_ids = sorted({row["thing_name"] for row in all_rows if row.get("thing_name")})
+def latest_source_timestamp(rows: list[dict[str, Any]], station_id: str, source_file: str) -> datetime | None:
+    latest: datetime | None = None
+    for row in rows:
+        if row.get("thing_name") != station_id or row.get("source_file") != source_file:
+            continue
+        for field in ("ingest_timestamp_utc", "event_timestamp_utc"):
+            timestamp = parse_iso_timestamp(row.get(field))
+            if timestamp and (latest is None or timestamp > latest):
+                latest = timestamp
+    return latest
+
+
+def build_payload(
+    environment: str,
+    station: str,
+    start_utc: datetime | None = None,
+    end_utc: datetime | None = None,
+) -> dict[str, Any]:
+    requested_station_ids = sorted(STATION_LABELS) if station == "all" else [station]
+    all_rows, source_files, warnings, resolved_start_utc, resolved_end_utc, requested_days = load_snapshot_rows(
+        environment,
+        requested_station_ids,
+        start_utc,
+        end_utc,
+    )
+    available_station_ids = sorted(STATION_LABELS)
     available_stations = [
         {
             "id": station_id,
@@ -317,6 +423,20 @@ def build_payload(environment: str, station: str) -> dict[str, Any]:
         for row in all_rows
         if (not environment or row.get("environment") == environment)
         and (station == "all" or row.get("thing_name") == station)
+        and (
+            not resolved_start_utc
+            or (
+                (row_timestamp := parse_iso_timestamp(row.get("event_timestamp_utc"))) is not None
+                and row_timestamp >= resolved_start_utc
+            )
+        )
+        and (
+            not resolved_end_utc
+            or (
+                (row_timestamp := parse_iso_timestamp(row.get("event_timestamp_utc"))) is not None
+                and row_timestamp <= resolved_end_utc
+            )
+        )
     ]
 
     response_rows: list[dict[str, Any]] = []
@@ -354,17 +474,62 @@ def build_payload(environment: str, station: str) -> dict[str, Any]:
     if not response_rows:
         warnings.append("No rows matched the current station/environment selection.")
 
+    selected_station_ids = requested_station_ids
+    missing_days_by_station: dict[str, list[str]] = {}
+    for source in source_files:
+        station_id = source.get("station_id")
+        requested_day = source.get("requested_day_utc")
+        if (
+            station_id in selected_station_ids
+            and source.get("missing_reason") == "not-found"
+            and requested_day
+        ):
+            missing_days_by_station.setdefault(station_id, []).append(requested_day)
+
+    for station_id, missing_days in missing_days_by_station.items():
+        missing_days.sort()
+        if len(missing_days) == 1:
+            warnings.append(f"No daily telemetry file was found for {station_label(station_id)} on {missing_days[0]}.")
+            continue
+        warnings.append(
+            f"{station_label(station_id)} is missing {len(missing_days)} daily telemetry file(s) in the selected window, "
+            f"from {missing_days[0]} through {missing_days[-1]}."
+        )
+
+    current_utc_day = datetime.now(timezone.utc).date().isoformat()
+    for source in source_files:
+        station_id = source.get("station_id")
+        if (
+            source.get("source_kind") != "live-s3"
+            or not station_id
+            or station_id not in selected_station_ids
+            or source.get("missing")
+            or source.get("requested_day_utc") != current_utc_day
+        ):
+            continue
+
+        source_modified_at = parse_iso_timestamp(source.get("modified_at_utc"))
+        latest_row_timestamp = latest_source_timestamp(all_rows, station_id, source.get("name", ""))
+        if not source_modified_at or not latest_row_timestamp:
+            continue
+
+        lag_seconds = max(int((source_modified_at - latest_row_timestamp).total_seconds()), 0)
+        source["latest_row_timestamp_utc"] = iso_timestamp(latest_row_timestamp)
+        source["data_lag_seconds"] = lag_seconds
+        if lag_seconds > STALE_SOURCE_THRESHOLD_SECONDS:
+            warnings.append(
+                f"{station_label(station_id)} latest row is {format_duration(lag_seconds)} older than the current "
+                "daily S3 telemetry object Last-Modified time. The dashboard is pulling the current UTC partition, "
+                "but the object contents appear stale."
+            )
+
     selected_station_label = "All stations" if station == "all" else station_label(station)
     live_source_count = sum(1 for source in source_files if source.get("source_kind") == "live-s3" and not source.get("missing"))
-    fallback_source_count = sum(
-        1 for source in source_files if source.get("source_kind") == "local-fallback" and not source.get("missing")
-    )
-    if live_source_count == len(source_files) and source_files:
+    error_source_count = sum(1 for source in source_files if source.get("missing_reason") == "error")
+    if live_source_count and error_source_count == 0:
         source_mode = "live-s3"
-    elif live_source_count and fallback_source_count:
-        source_mode = "mixed"
-    elif fallback_source_count:
-        source_mode = "local-fallback"
+    elif live_source_count:
+        source_mode = "partial-live"
     else:
         source_mode = "unavailable"
 
@@ -372,7 +537,7 @@ def build_payload(environment: str, station: str) -> dict[str, Any]:
         "The dashboard now treats the CSVs as already-engineered measurements and does not apply any transforms.",
         "Rows with `-9999` are treated as missing values and omitted from charts/cards.",
         "Fields in `debug_json` are merged into the row so optional channels like SW2 remain available.",
-        "The API polls each station's S3 `latest.csv` object first and only uses the bundled local CSV as a fallback.",
+        "The API loads station telemetry from UTC-partitioned daily S3 CSV objects and does not use a local CSV fallback.",
     ]
 
     return {
@@ -385,6 +550,9 @@ def build_payload(environment: str, station: str) -> dict[str, Any]:
             "row_count": len(response_rows),
             "latest_event_timestamp_utc": latest_event_timestamp,
             "latest_ingest_timestamp_utc": latest_ingest_timestamp,
+            "requested_start_timestamp_utc": iso_timestamp(resolved_start_utc),
+            "requested_end_timestamp_utc": iso_timestamp(resolved_end_utc),
+            "requested_day_count": len(requested_days),
             "poll_interval_seconds": DEFAULT_POLL_INTERVAL_SECONDS,
             "source_files": source_files,
             "available_stations": available_stations,
@@ -393,7 +561,7 @@ def build_payload(environment: str, station: str) -> dict[str, Any]:
         "profile": {
             "profile_id": "rmbl-direct-station-snapshots",
             "display_name": "RMBL Direct Station Snapshots",
-            "description": "Direct parse of each station's live S3 latest.csv object with no transform layer.",
+            "description": "Direct parse of each station's UTC-partitioned S3 telemetry CSVs with no transform layer.",
             "assumptions": assumptions,
         },
         "metrics": METRIC_DEFINITIONS,
@@ -405,6 +573,12 @@ def build_payload(environment: str, station: str) -> dict[str, Any]:
 class DashboardHandler(SimpleHTTPRequestHandler):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, directory=str(BASE_DIR), **kwargs)
+
+    def end_headers(self) -> None:
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Pragma", "no-cache")
+        self.send_header("Expires", "0")
+        super().end_headers()
 
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
@@ -422,7 +596,9 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         params = parse_qs(query)
         environment = params.get("environment", [DEFAULT_ENVIRONMENT])[0] or DEFAULT_ENVIRONMENT
         station = params.get("station", [DEFAULT_STATION])[0] or DEFAULT_STATION
-        payload = build_payload(environment, station)
+        start_utc = parse_iso_timestamp(params.get("start", [""])[0] or None)
+        end_utc = parse_iso_timestamp(params.get("end", [""])[0] or None)
+        payload = build_payload(environment, station, start_utc=start_utc, end_utc=end_utc)
         self.respond_json(payload)
 
     def respond_json(self, payload: dict[str, Any], status_code: int = 200) -> None:
