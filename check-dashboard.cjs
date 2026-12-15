@@ -20,4 +20,53 @@ for (const [day,hour,length] of [['2026-03-08',7,23],['2026-11-01',6,25],['2026-
 }
 state.controls.utcOffset='+05:30';
 assert.equal(localDateInputToUtcStart('2026-12-14'),'2026-12-13T18:30:00Z');
+assert.equal(localCalendarDayCount('2026-01-01','2026-01-30'),30);
+assert.equal(localCalendarDayCount('2026-01-01','2026-01-31'),31);
+assert.equal(addCalendarDaysIso('2026-01-01',29),'2026-01-30');
+state.controls.utcOffset='America/Denver';
+state.controls.rangePreset='custom';
+state.controls.customStartUtc=localDateInputToUtcStart('2026-01-01');
+state.controls.customEndUtc=localDateInputToUtcEnd('2026-01-30');
+assert.equal(customRangeValidationMessage(),'');
+assert.deepEqual(customRangeInputBounds('2026-01-01',"2026-01-30"),{
+  startMin:'2026-01-01',startMax:'2026-01-30',endMin:'2026-01-01',endMax:'2026-01-30'
+});
+assert.equal(customRangeInputBounds('2026-01-01','').endMax,'2026-01-30');
+assert.equal(customRangeInputBounds('','2026-01-31').startMin,'2026-01-02');
+state.controls.customEndUtc=localDateInputToUtcEnd('2026-01-31');
+assert(customRangeValidationMessage().includes('30 local calendar days'));
+state.controls.customStartUtc=localDateInputToUtcStart('2026-03-07');
+state.controls.customEndUtc=localDateInputToUtcEnd('2026-04-05');
+assert.equal(localCalendarDayCount('2026-03-07','2026-04-05'),30);
+assert.equal(new Date(state.controls.customStartUtc).getUTCHours(),7);
+assert.equal(new Date(state.controls.customEndUtc).getUTCHours(),5);
+assert.equal(customRangeValidationMessage(),'');
+state.controls.customStartUtc=localDateInputToUtcStart('2026-10-25');
+state.controls.customEndUtc=localDateInputToUtcEnd('2026-11-23');
+assert.equal(localCalendarDayCount('2026-10-25','2026-11-23'),30);
+assert.equal(new Date(state.controls.customStartUtc).getUTCHours(),6);
+assert.equal(new Date(state.controls.customEndUtc).getUTCHours(),6);
+assert.equal(customRangeValidationMessage(),'');
+state.controls.customStartUtc=localDateInputToUtcStart('2024-01-01');
+state.controls.customEndUtc=localDateInputToUtcEnd('2024-12-31');
+assert.equal(localCalendarDayCount('2024-01-01','2024-12-31'),366);
+assert.equal(addCalendarDaysIso('2024-01-01',365),'2024-12-31');
+assert(customRangeValidationMessage().includes('30 local calendar days'));
+assert.equal(RANGE_MINIMUM_RESOLUTION['90d'],'3h');
+assert.equal(RANGE_MINIMUM_RESOLUTION.all,undefined);
+assert.equal(normalizeRangePresetValue('all'),'90d');
+assert.equal(normalizeRangePresetValue('90d'),'90d');
+assert.equal(normalizeRangePresetValue('30d'),'30d');
+const ninetyDayBounds=resolvedFetchBounds('90d');
+assert.equal(ninetyDayBounds.end.getTime()-ninetyDayBounds.start.getTime(),90*24*60*60*1000);
+state.controls.rangePreset='90d';
+assert.equal(minimumResolutionForSelection(),'3h');
+state.controls.rangePreset='custom';
+state.controls.customStartUtc=localDateInputToUtcStart('2026-01-01');
+state.controls.customEndUtc=localDateInputToUtcEnd('2026-01-30');
+const indexHtml=require('node:fs').readFileSync('index.html','utf8');
+assert(indexHtml.includes('<option value="90d">90 Days</option>'));
+assert(!indexHtml.includes('Year to Date'));
+assert(!indexHtml.includes('value="all"'));
+
 `);

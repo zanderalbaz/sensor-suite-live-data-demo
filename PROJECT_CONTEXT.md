@@ -82,7 +82,7 @@ The main operational change in this redesign is that range protection now happen
 - `72h`: minimum `5m`
 - `7d`: minimum `15m`
 - `30d`: minimum `1h`
-- `Year to Date`: minimum `3h`
+- `90 Days`: minimum `3h`
 - `Custom Range`: inferred from duration using the same thresholds
 
 ### Behavior

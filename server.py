@@ -5,17 +5,21 @@ import argparse
 import csv
 import io
 import json
+import logging
 import math
 import os
+import re
 import threading
 import time
-from datetime import date, datetime, timedelta, timezone
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from datetime import date, datetime, timedelta, timezone, tzinfo
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, quote
 from urllib.request import Request, urlopen
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from flask import Flask, Response, request, send_from_directory
 
@@ -23,11 +27,14 @@ BASE_DIR = Path(__file__).resolve().parent
 S3_BUCKET_BASE_URL = (
     "https://rmbl-sensor-suite-weather-telemetry-495040696980-us-west-2.s3.us-west-2.amazonaws.com"
 )
+LOGGER = logging.getLogger("rmbl.sensor_suite")
 
 STATION_LABELS = {
     "rut241-station-001": "Research Meadow",
     "rut241-station-002": "billy barr",
 }
+
+DEFAULT_TIMEZONE_NAME = "America/Denver"
 
 
 def env_int(name: str, default: int) -> int:
@@ -37,16 +44,90 @@ def env_int(name: str, default: int) -> int:
         return default
 
 
+def env_positive_float(name: str, default: float) -> float:
+    try:
+        value = float(os.getenv(name, str(default)))
+    except ValueError:
+        return default
+    if not math.isfinite(value) or value <= 0:
+        return default
+    return value
+
+
 DEFAULT_ENVIRONMENT = os.getenv("RMBL_ENVIRONMENT", "prod")
 DEFAULT_STATION = os.getenv("RMBL_STATION", "rut241-station-001")
 DEFAULT_HOST = os.getenv("RMBL_HOST", "127.0.0.1")
 DEFAULT_PORT = env_int("RMBL_PORT", env_int("PORT", 8000))
 DEFAULT_POLL_INTERVAL_SECONDS = env_int("RMBL_POLL_INTERVAL_SECONDS", 5 * 60)
 STALE_SOURCE_THRESHOLD_SECONDS = env_int("RMBL_STALE_SOURCE_THRESHOLD_SECONDS", 30 * 60)
-MAX_RANGE_FETCH_DAYS = max(env_int("RMBL_MAX_RANGE_FETCH_DAYS", 367), 1)
+MAX_RANGE_FETCH_DAYS = min(max(env_int("RMBL_MAX_RANGE_FETCH_DAYS", 91), 1), 91)
 RATE_LIMIT_WINDOW_SECONDS = max(env_int("RMBL_RATE_LIMIT_WINDOW_SECONDS", 60), 1)
 TELEMETRY_RATE_LIMIT = max(env_int("RMBL_TELEMETRY_RATE_LIMIT", 60), 1)
 WINDROSE_RATE_LIMIT = max(env_int("RMBL_WINDROSE_RATE_LIMIT", 30), 1)
+REQUEST_DEADLINE_SECONDS = env_positive_float("RMBL_REQUEST_DEADLINE_SECONDS", 25.0)
+UPSTREAM_OBJECT_TIMEOUT_SECONDS = env_positive_float("RMBL_UPSTREAM_OBJECT_TIMEOUT_SECONDS", 6.0)
+# Provisional cap for a daily CSV object; representative production daily files are
+# expected to be well below this and the value can be tuned after deployment.
+MAX_DAILY_OBJECT_BYTES = max(env_int("RMBL_MAX_DAILY_OBJECT_BYTES", 5 * 1024 * 1024), 1)
+UPSTREAM_MAX_CONCURRENCY = max(env_int("RMBL_UPSTREAM_MAX_CONCURRENCY", 4), 1)
+PRESET_BOUNDARY_TOLERANCE_SECONDS = 60
+MAX_CUSTOM_CALENDAR_DAYS = 30
+SUPPORTED_RANGE_PRESETS = ("6h", "24h", "72h", "7d", "30d", "90d", "custom")
+RANGE_DURATIONS_SECONDS = {
+    "6h": 6 * 60 * 60,
+    "24h": 24 * 60 * 60,
+    "72h": 72 * 60 * 60,
+    "7d": 7 * 24 * 60 * 60,
+    "30d": 30 * 24 * 60 * 60,
+    "90d": 90 * 24 * 60 * 60,
+}
+ALLOWED_QUERY_PARAMETERS = {
+    "environment",
+    "station",
+    "range",
+    "resolution",
+    "chartAverage",
+    "start",
+    "end",
+    "timezone",
+    "tz",
+    "utcOffset",
+    "_",
+}
+TIMEZONE_QUERY_PARAMETERS = ("timezone", "tz", "utcOffset")
+FIXED_UTC_OFFSET_PATTERN = re.compile(r"^([+-])(\d{2}):(\d{2})$")
+MALFORMED_PERCENT_ESCAPE_PATTERN = re.compile(r"%(?![0-9A-Fa-f]{2})")
+FETCH_CHUNK_BYTES = 64 * 1024
+
+
+class RequestValidationError(ValueError):
+    """A public API request failed validation before any upstream retrieval."""
+
+
+class UpstreamError(Exception):
+    """Base class for controlled upstream retrieval failures."""
+
+
+class UpstreamTimeoutError(UpstreamError):
+    """An upstream object or the total request deadline timed out."""
+
+
+class UpstreamDeadlineExceeded(UpstreamTimeoutError):
+    """The total request deadline was exceeded."""
+
+
+class UpstreamResponseTooLargeError(UpstreamError):
+    """A daily CSV object exceeded the configured maximum byte size."""
+
+
+class UpstreamPayloadError(UpstreamError):
+    """An upstream object could not be decoded as UTF-8 text."""
+
+
+_FETCH_THREAD_CONTEXT = threading.local()
+_UPSTREAM_EXECUTOR_LOCK = threading.Lock()
+_UPSTREAM_EXECUTOR: ThreadPoolExecutor | None = None
+_UPSTREAM_EXECUTOR_WORKERS: int | None = None
 ALBEDO_MIN_DOWNWELLING_W_M2 = 20.0
 CHART_AVERAGE_WINDOWS_MS = {
     "raw": 0,
@@ -65,7 +146,7 @@ RANGE_MINIMUM_RESOLUTION = {
     "72h": "5m",
     "7d": "15m",
     "30d": "1h",
-    "all": "3h",
+    "90d": "3h",
 }
 RATE_LIMIT_STORE: dict[str, list[float]] = {}
 RATE_LIMIT_LOCK = threading.Lock()
@@ -165,8 +246,12 @@ METRIC_DEFINITIONS = [
 ]
 
 
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
 def iso_now() -> str:
-    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    return utc_now().replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
 def iso_timestamp(value: datetime | None) -> str | None:
@@ -188,6 +273,243 @@ def parse_iso_timestamp(value: str | None) -> datetime | None:
         return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(timezone.utc)
     except ValueError:
         return None
+
+
+def parse_query_parameters(query_string: str) -> dict[str, str]:
+    if MALFORMED_PERCENT_ESCAPE_PATTERN.search(query_string) or "\ufffd" in query_string:
+        raise RequestValidationError("The query string could not be parsed.")
+    try:
+        parsed = parse_qs(query_string, keep_blank_values=True)
+    except ValueError as error:
+        raise RequestValidationError("The query string could not be parsed.") from error
+
+    single_values: dict[str, str] = {}
+    for key, values in parsed.items():
+        if "\ufffd" in key:
+            raise RequestValidationError("The query string could not be parsed.")
+        if key not in ALLOWED_QUERY_PARAMETERS:
+            raise RequestValidationError("Unsupported query parameter.")
+        if len(values) != 1:
+            raise RequestValidationError("Query parameters must be provided at most once.")
+        value = values[0]
+        if value == "":
+            raise RequestValidationError("Query parameters must not be empty.")
+        if "\ufffd" in value or any(ord(character) < 32 or ord(character) == 127 for character in value):
+            raise RequestValidationError("The query string could not be parsed.")
+        single_values[key] = value
+    return single_values
+
+
+def parse_timezone_parameter(value: str | None) -> tuple[str, tzinfo]:
+    if value is None:
+        return DEFAULT_TIMEZONE_NAME, ZoneInfo(DEFAULT_TIMEZONE_NAME)
+
+    if (
+        value == ""
+        or value != value.strip()
+        or len(value) > 100
+        or any(ord(character) < 32 or ord(character) == 127 for character in value)
+    ):
+        raise RequestValidationError("The timezone parameter is invalid.")
+
+    offset_match = FIXED_UTC_OFFSET_PATTERN.fullmatch(value)
+    if offset_match:
+        sign, hour_text, minute_text = offset_match.groups()
+        hours = int(hour_text)
+        minutes = int(minute_text)
+        if minutes >= 60 or minutes % 15 != 0:
+            raise RequestValidationError("Fixed UTC offsets must use 15-minute increments between -12:00 and +14:00.")
+        total_minutes = hours * 60 + minutes
+        if sign == "-":
+            total_minutes = -total_minutes
+        if total_minutes < -(12 * 60) or total_minutes > 14 * 60:
+            raise RequestValidationError("Fixed UTC offsets must be between -12:00 and +14:00.")
+        sign_out = "-" if total_minutes < 0 else "+"
+        absolute_minutes = abs(total_minutes)
+        canonical = f"{sign_out}{absolute_minutes // 60:02d}:{absolute_minutes % 60:02d}"
+        return canonical, timezone(timedelta(minutes=total_minutes))
+
+    if value.startswith("/") or ".." in value or "\\" in value:
+        raise RequestValidationError("The timezone parameter is invalid.")
+    try:
+        zone = ZoneInfo(value)
+    except (ZoneInfoNotFoundError, ValueError, OSError) as error:
+        raise RequestValidationError("The timezone parameter is invalid.") from error
+    if zone is None:
+        raise RequestValidationError("The timezone parameter is invalid.")
+    return value, zone
+
+
+def parse_api_timestamp(value: str | None, parameter_name: str) -> datetime | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or value == "" or value != value.strip():
+        raise RequestValidationError(
+            f"The '{parameter_name}' timestamp must be a valid ISO 8601 timestamp with a timezone."
+        )
+    candidate = value
+    if candidate[-1:] in ("Z", "z"):
+        candidate = candidate[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(candidate)
+    except ValueError as error:
+        raise RequestValidationError(
+            f"The '{parameter_name}' timestamp must be a valid ISO 8601 timestamp with a timezone."
+        ) from error
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise RequestValidationError(
+            f"The '{parameter_name}' timestamp must include a timezone offset or Z."
+        )
+    return parsed.astimezone(timezone.utc)
+
+
+def validate_resolved_window_limits(start_utc: datetime, end_utc: datetime) -> None:
+    if end_utc < start_utc:
+        raise RequestValidationError("The end timestamp must not be earlier than the start timestamp.")
+    if (end_utc - start_utc).total_seconds() > MAX_RANGE_FETCH_DAYS * 24 * 60 * 60:
+        raise RequestValidationError("The requested time range exceeds the maximum supported duration.")
+    utc_day_count = (end_utc.date() - start_utc.date()).days + 1
+    if utc_day_count > MAX_RANGE_FETCH_DAYS:
+        raise RequestValidationError(
+            f"The requested time range spans too many UTC days; the maximum allowed is {MAX_RANGE_FETCH_DAYS}."
+        )
+
+
+def validate_custom_local_calendar_days(start_utc: datetime, end_utc: datetime, zone: tzinfo) -> int:
+    if end_utc < start_utc:
+        raise RequestValidationError("The end timestamp must not be earlier than the start timestamp.")
+    local_start_date = start_utc.astimezone(zone).date()
+    local_end_date = end_utc.astimezone(zone).date()
+    calendar_days = (local_end_date - local_start_date).days + 1
+    if calendar_days > MAX_CUSTOM_CALENDAR_DAYS:
+        raise RequestValidationError(
+            f"Custom ranges are limited to {MAX_CUSTOM_CALENDAR_DAYS} local calendar days, inclusive."
+        )
+    return calendar_days
+
+
+def resolve_window_bounds_for_request(
+    range_name: str,
+    zone: tzinfo,
+    supplied_start: datetime | None,
+    supplied_end: datetime | None,
+    now_utc: datetime,
+) -> tuple[datetime, datetime]:
+    tolerance_seconds = float(PRESET_BOUNDARY_TOLERANCE_SECONDS)
+
+    if range_name == "90d":
+        duration = timedelta(seconds=RANGE_DURATIONS_SECONDS["90d"])
+        expected_start = now_utc - duration
+        expected_end = now_utc
+        if supplied_start is None and supplied_end is None:
+            return expected_start, expected_end
+        if supplied_start is None or supplied_end is None:
+            raise RequestValidationError(
+                "Provide both start and end for a preset range, or omit both so the server can resolve the preset window."
+            )
+        if supplied_end < supplied_start:
+            raise RequestValidationError("The end timestamp must not be earlier than the start timestamp.")
+        start_skew = abs((supplied_start - expected_start).total_seconds())
+        end_skew = abs((supplied_end - expected_end).total_seconds())
+        if start_skew > tolerance_seconds or end_skew > tolerance_seconds:
+            raise RequestValidationError(
+                "The supplied start and end do not match the rolling 90-day window. Omit start and end to let the server resolve it."
+            )
+        return supplied_start, supplied_end
+
+    if range_name in RANGE_DURATIONS_SECONDS:
+        duration = timedelta(seconds=RANGE_DURATIONS_SECONDS[range_name])
+        expected_end = now_utc
+        expected_start = now_utc - duration
+        if supplied_start is None and supplied_end is None:
+            return expected_start, expected_end
+        if supplied_start is None or supplied_end is None:
+            raise RequestValidationError(
+                "Provide both start and end for a preset range, or omit both so the server can resolve the preset window."
+            )
+        if supplied_end < supplied_start:
+            raise RequestValidationError("The end timestamp must not be earlier than the start timestamp.")
+        duration_skew = abs(((supplied_end - supplied_start) - duration).total_seconds())
+        if duration_skew > tolerance_seconds:
+            raise RequestValidationError(
+                "The supplied start and end do not match the requested preset duration. Omit start and end to let the server resolve it."
+            )
+        if supplied_start > now_utc + timedelta(seconds=tolerance_seconds) or (
+            supplied_end > now_utc + timedelta(seconds=tolerance_seconds)
+        ):
+            raise RequestValidationError("The requested window must not extend into the future.")
+        return supplied_start, supplied_end
+
+    raise RequestValidationError("Unsupported range preset.")
+
+
+def parse_telemetry_query(query_string: str) -> dict[str, Any]:
+    params = parse_query_parameters(query_string)
+
+    station = params.get("station", DEFAULT_STATION)
+    if station not in STATION_LABELS:
+        raise RequestValidationError("Unsupported station ID. Choose one of the configured stations.")
+
+    environment = params.get("environment", DEFAULT_ENVIRONMENT)
+    if environment != DEFAULT_ENVIRONMENT:
+        raise RequestValidationError("Unsupported environment. Only the configured public demo environment is served.")
+
+    range_name = params.get("range", "24h")
+    if range_name not in SUPPORTED_RANGE_PRESETS:
+        raise RequestValidationError(
+            "Unsupported range preset. Choose one of: " + ", ".join(SUPPORTED_RANGE_PRESETS) + "."
+        )
+
+    for resolution_parameter in ("resolution", "chartAverage"):
+        if resolution_parameter in params and params[resolution_parameter] not in CHART_AVERAGE_ORDER:
+            raise RequestValidationError(
+                "Unsupported resolution. Choose one of: " + ", ".join(CHART_AVERAGE_ORDER) + "."
+            )
+    if "resolution" in params:
+        requested_resolution = params["resolution"]
+    elif "chartAverage" in params:
+        requested_resolution = params["chartAverage"]
+    else:
+        requested_resolution = "raw"
+
+    timezone_parameters_present = [name for name in TIMEZONE_QUERY_PARAMETERS if name in params]
+    if len(timezone_parameters_present) > 1:
+        raise RequestValidationError("Specify at most one of timezone, tz, or utcOffset.")
+    timezone_parameter_name = timezone_parameters_present[0] if timezone_parameters_present else None
+    timezone_name, zone = parse_timezone_parameter(
+        params[timezone_parameter_name] if timezone_parameter_name else None
+    )
+
+    supplied_start = parse_api_timestamp(params.get("start"), "start")
+    supplied_end = parse_api_timestamp(params.get("end"), "end")
+
+    if range_name == "custom":
+        if supplied_start is None or supplied_end is None:
+            raise RequestValidationError("Custom ranges require both start and end timestamps.")
+        if supplied_end < supplied_start:
+            raise RequestValidationError("The end timestamp must not be earlier than the start timestamp.")
+        validate_custom_local_calendar_days(supplied_start, supplied_end, zone)
+        resolved_start = supplied_start
+        resolved_end = supplied_end
+    else:
+        resolved_start, resolved_end = resolve_window_bounds_for_request(
+            range_name,
+            zone,
+            supplied_start,
+            supplied_end,
+            utc_now(),
+        )
+
+    validate_resolved_window_limits(resolved_start, resolved_end)
+    return {
+        "environment": environment,
+        "station": station,
+        "range": range_name,
+        "requested_resolution": requested_resolution,
+        "start_utc": resolved_start,
+        "end_utc": resolved_end,
+        "timezone": timezone_name,
+    }
 
 
 def chart_average_window_ms(value: str | None) -> int:
@@ -213,15 +535,16 @@ def minimum_resolution_for_request(
     start_utc: datetime | None,
     end_utc: datetime | None,
 ) -> str:
+    candidates = ["raw"]
     normalized_range = (range_name or "").strip()
     if normalized_range in RANGE_MINIMUM_RESOLUTION:
-        return RANGE_MINIMUM_RESOLUTION[normalized_range]
+        candidates.append(RANGE_MINIMUM_RESOLUTION[normalized_range])
 
     if start_utc and end_utc:
         duration_seconds = max((end_utc - start_utc).total_seconds(), 0.0)
-        return duration_to_minimum_resolution(duration_seconds)
+        candidates.append(duration_to_minimum_resolution(duration_seconds))
 
-    return "raw"
+    return max(candidates, key=lambda resolution: CHART_AVERAGE_ORDER.index(resolution))
 
 
 def coarsest_resolution(requested: str | None, minimum: str) -> str:
@@ -441,14 +764,14 @@ def normalize_requested_window(
     start_utc: datetime | None,
     end_utc: datetime | None,
 ) -> tuple[datetime, datetime, list[date], list[str]]:
-    now_utc = datetime.now(timezone.utc)
+    now_utc = utc_now()
     resolved_start = start_utc
     resolved_end = end_utc
-    warnings: list[str] = []
 
-    if resolved_start and resolved_end and resolved_end < resolved_start:
-        resolved_start, resolved_end = resolved_end, resolved_start
-        warnings.append("Requested range end was earlier than start, so the dashboard swapped them.")
+    if resolved_start is not None and (resolved_start.tzinfo is None or resolved_start.utcoffset() is None):
+        raise RequestValidationError("The start timestamp must include a timezone offset or Z.")
+    if resolved_end is not None and (resolved_end.tzinfo is None or resolved_end.utcoffset() is None):
+        raise RequestValidationError("The end timestamp must include a timezone offset or Z.")
 
     if resolved_start is None and resolved_end is None:
         resolved_start = now_utc.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -458,20 +781,15 @@ def normalize_requested_window(
     elif resolved_end is None:
         resolved_end = now_utc
 
+    resolved_start = resolved_start.astimezone(timezone.utc)
+    resolved_end = resolved_end.astimezone(timezone.utc)
+    validate_resolved_window_limits(resolved_start, resolved_end)
+
     requested_days = [
         resolved_start.date() + timedelta(days=offset)
         for offset in range((resolved_end.date() - resolved_start.date()).days + 1)
     ]
-
-    if len(requested_days) > MAX_RANGE_FETCH_DAYS:
-        requested_days = requested_days[-MAX_RANGE_FETCH_DAYS:]
-        resolved_start = datetime.combine(requested_days[0], datetime.min.time(), tzinfo=timezone.utc)
-        warnings.append(
-            f"Requested window exceeded the {MAX_RANGE_FETCH_DAYS}-day fetch cap, so the dashboard loaded the most recent "
-            f"{MAX_RANGE_FETCH_DAYS} days instead."
-        )
-
-    return resolved_start, resolved_end, requested_days, warnings
+    return resolved_start, resolved_end, requested_days, []
 
 
 def parse_header_timestamp(value: str | None) -> str | None:
@@ -486,7 +804,50 @@ def parse_header_timestamp(value: str | None) -> str | None:
     return parsed.astimezone(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
+def current_fetch_deadline() -> float | None:
+    deadline = getattr(_FETCH_THREAD_CONTEXT, "deadline_monotonic", None)
+    return float(deadline) if deadline is not None else None
+
+
+def check_fetch_deadline() -> None:
+    deadline = current_fetch_deadline()
+    if deadline is not None and time.monotonic() >= deadline:
+        raise UpstreamDeadlineExceeded("The upstream telemetry request timed out.")
+
+
+def current_fetch_timeout() -> float:
+    deadline = current_fetch_deadline()
+    if deadline is None:
+        return UPSTREAM_OBJECT_TIMEOUT_SECONDS
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise UpstreamDeadlineExceeded("The upstream telemetry request timed out.")
+    return max(min(UPSTREAM_OBJECT_TIMEOUT_SECONDS, remaining), 0.001)
+
+
+def text_exceeds_daily_object_limit(csv_text: str) -> bool:
+    if len(csv_text) > MAX_DAILY_OBJECT_BYTES:
+        return True
+    return len(csv_text.encode("utf-8")) > MAX_DAILY_OBJECT_BYTES
+
+
+def get_upstream_executor() -> ThreadPoolExecutor:
+    global _UPSTREAM_EXECUTOR, _UPSTREAM_EXECUTOR_WORKERS
+    workers = max(int(UPSTREAM_MAX_CONCURRENCY), 1)
+    with _UPSTREAM_EXECUTOR_LOCK:
+        if _UPSTREAM_EXECUTOR is None or _UPSTREAM_EXECUTOR_WORKERS != workers:
+            if _UPSTREAM_EXECUTOR is not None:
+                try:
+                    _UPSTREAM_EXECUTOR.shutdown(wait=False, cancel_futures=True)
+                except TypeError:
+                    _UPSTREAM_EXECUTOR.shutdown(wait=False)
+            _UPSTREAM_EXECUTOR = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="rmbl-upstream")
+            _UPSTREAM_EXECUTOR_WORKERS = workers
+        return _UPSTREAM_EXECUTOR
+
+
 def fetch_live_csv_text(url: str) -> tuple[str, dict[str, str]]:
+    timeout = current_fetch_timeout()
     request = Request(
         url,
         headers={
@@ -495,10 +856,88 @@ def fetch_live_csv_text(url: str) -> tuple[str, dict[str, str]]:
             "User-Agent": "rmbl-station-snapshot-console/1.0",
         },
     )
-    with urlopen(request, timeout=20) as response:
-        body = response.read().decode("utf-8")
-        headers = {key: value for key, value in response.headers.items()}
+    with urlopen(request, timeout=timeout) as response:
+        headers_object = getattr(response, "headers", None)
+        headers = (
+            {key: value for key, value in headers_object.items()}
+            if headers_object is not None and hasattr(headers_object, "items")
+            else {}
+        )
+        content_length_value = headers_object.get("Content-Length") if hasattr(headers_object, "get") else None
+        if content_length_value is not None:
+            try:
+                declared_length = int(content_length_value)
+            except (TypeError, ValueError):
+                declared_length = None
+            if declared_length is not None and declared_length > MAX_DAILY_OBJECT_BYTES:
+                raise UpstreamResponseTooLargeError("The daily telemetry file exceeded the server size limit.")
+
+        chunks: list[bytes] = []
+        total_bytes = 0
+        while True:
+            check_fetch_deadline()
+            try:
+                chunk = response.read(FETCH_CHUNK_BYTES)
+            except TypeError:
+                chunk = response.read()
+            if not chunk:
+                break
+            total_bytes += len(chunk)
+            if total_bytes > MAX_DAILY_OBJECT_BYTES:
+                raise UpstreamResponseTooLargeError("The daily telemetry file exceeded the server size limit.")
+            chunks.append(chunk)
+        check_fetch_deadline()
+    try:
+        body = b"".join(chunks).decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise UpstreamPayloadError("The daily telemetry file could not be decoded as UTF-8.") from error
     return body, headers
+
+
+def _run_fetch_task(url: str, task_deadline: float) -> tuple[str, Any, Any]:
+    _FETCH_THREAD_CONTEXT.deadline_monotonic = task_deadline
+    try:
+        if time.monotonic() >= task_deadline:
+            raise UpstreamTimeoutError("The upstream telemetry request timed out.")
+        csv_text, headers = fetch_live_csv_text(url)
+        if not isinstance(csv_text, str):
+            raise UpstreamPayloadError("The daily telemetry file could not be decoded as UTF-8.")
+        if text_exceeds_daily_object_limit(csv_text):
+            raise UpstreamResponseTooLargeError("The daily telemetry file exceeded the server size limit.")
+        return ("ok", csv_text, headers)
+    except Exception as error:
+        return ("error", error)
+    finally:
+        if hasattr(_FETCH_THREAD_CONTEXT, "deadline_monotonic"):
+            delattr(_FETCH_THREAD_CONTEXT, "deadline_monotonic")
+
+
+def safe_daily_source_label(day_utc: date) -> str:
+    return f"{day_utc.isoformat()} UTC"
+
+
+def is_timeout_failure(error: BaseException) -> bool:
+    if isinstance(error, (TimeoutError, UpstreamTimeoutError)):
+        return True
+    if isinstance(error, URLError) and isinstance(error.reason, TimeoutError):
+        return True
+    return False
+
+
+def public_error_message(error: BaseException) -> str:
+    if isinstance(error, UpstreamResponseTooLargeError):
+        return "The daily telemetry file exceeded the server size limit."
+    if is_timeout_failure(error):
+        return "The upstream telemetry request timed out."
+    return "The upstream telemetry service was unavailable."
+
+
+def public_warning_reason(error: BaseException) -> str:
+    if isinstance(error, UpstreamResponseTooLargeError):
+        return "the daily file exceeded the server size limit"
+    if is_timeout_failure(error):
+        return "the upstream request timed out"
+    return "the upstream telemetry service was unavailable"
 
 
 def parse_snapshot_text(
@@ -560,11 +999,78 @@ def parse_snapshot_text(
         "name": source_name,
         "missing": False,
         "source_kind": source_kind,
-        "source_url": source_url,
         "row_count": len(rows),
         "modified_at_utc": modified_at_utc,
-        "etag": etag,
     }
+
+
+def missing_source_entry(
+    spec: dict[str, Any],
+    missing_reason: str,
+    public_error: str | None = None,
+) -> dict[str, Any]:
+    entry: dict[str, Any] = {
+        "name": spec["label"],
+        "missing": True,
+        "missing_reason": missing_reason,
+        "source_kind": "live-s3",
+        "row_count": 0,
+        "modified_at_utc": None,
+        "station_id": spec["station_id"],
+        "requested_day_utc": spec["day"].isoformat(),
+    }
+    if public_error is not None:
+        entry["error"] = public_error
+    return entry
+
+
+def process_fetch_outcome(
+    spec: dict[str, Any],
+    outcome: tuple[str, Any, Any],
+) -> tuple[list[dict[str, Any]], dict[str, Any], str | None]:
+    if outcome[0] == "ok":
+        csv_text = outcome[1]
+        headers = outcome[2] if isinstance(outcome[2], dict) else {}
+        try:
+            rows, source_info = parse_snapshot_text(
+                csv_text,
+                spec["label"],
+                source_kind="live-s3",
+                modified_at_utc=parse_header_timestamp(headers.get("Last-Modified")),
+            )
+        except Exception as error:
+            LOGGER.warning(
+                "Telemetry parse failed for %s on %s: %s",
+                spec["station_id"],
+                spec["day"].isoformat(),
+                error,
+            )
+            payload_error = UpstreamPayloadError("The daily telemetry file could not be parsed.")
+            return (
+                [],
+                missing_source_entry(spec, "error", public_error_message(payload_error)),
+                f"Live fetch failed for {station_label(spec['station_id'])} on {spec['day'].isoformat()}: "
+                "the daily file could not be parsed.",
+            )
+        source_info["station_id"] = spec["station_id"]
+        source_info["requested_day_utc"] = spec["day"].isoformat()
+        return rows, source_info, None
+
+    error = outcome[1]
+    if isinstance(error, HTTPError) and error.code == 404:
+        return [], missing_source_entry(spec, "not-found"), None
+
+    LOGGER.warning(
+        "Live telemetry fetch failed for %s on %s: %s",
+        spec["station_id"],
+        spec["day"].isoformat(),
+        error,
+    )
+    warning = (
+        f"Live fetch failed for {station_label(spec['station_id'])} on {spec['day'].isoformat()}: "
+        f"{public_warning_reason(error)}."
+    )
+    return [], missing_source_entry(spec, "error", public_error_message(error)), warning
 
 
 def load_snapshot_rows(
@@ -574,82 +1080,112 @@ def load_snapshot_rows(
     end_utc: datetime | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str], datetime, datetime, list[date]]:
     all_rows: list[dict[str, Any]] = []
-    source_files: list[dict[str, Any]] = []
     resolved_start_utc, resolved_end_utc, requested_days, warnings = normalize_requested_window(start_utc, end_utc)
 
+    task_specs: list[dict[str, Any]] = []
     for station_id in station_ids:
         for requested_day in requested_days:
-            object_url = build_daily_object_url(environment, station_id, requested_day)
-            source_name = build_daily_object_key(environment, station_id, requested_day)
-            try:
-                csv_text, headers = fetch_live_csv_text(object_url)
-                rows, source_info = parse_snapshot_text(
-                    csv_text,
-                    source_name,
-                    source_kind="live-s3",
-                    source_url=object_url,
-                    modified_at_utc=parse_header_timestamp(headers.get("Last-Modified")),
-                    etag=(headers.get("ETag") or "").strip('"') or None,
-                )
-                source_info["station_id"] = station_id
-                source_info["requested_day_utc"] = requested_day.isoformat()
-                source_files.append(source_info)
-                all_rows.extend(rows)
-            except HTTPError as error:
-                if error.code == 404:
-                    source_files.append(
-                        {
-                            "name": source_name,
-                            "missing": True,
-                            "missing_reason": "not-found",
-                            "source_kind": "live-s3",
-                            "source_url": object_url,
-                            "row_count": 0,
-                            "modified_at_utc": None,
-                            "etag": None,
-                            "station_id": station_id,
-                            "requested_day_utc": requested_day.isoformat(),
-                        }
-                    )
-                    continue
-                warnings.append(
-                    f"Live fetch failed for {station_label(station_id)} on {requested_day.isoformat()}: {error}."
-                )
-                source_files.append(
-                    {
-                        "name": source_name,
-                        "missing": True,
-                        "missing_reason": "error",
-                        "source_kind": "live-s3",
-                        "source_url": object_url,
-                        "row_count": 0,
-                        "modified_at_utc": None,
-                        "etag": None,
-                        "station_id": station_id,
-                        "requested_day_utc": requested_day.isoformat(),
-                        "error": str(error),
-                    }
-                )
-            except (URLError, TimeoutError, OSError) as error:
-                warnings.append(
-                    f"Live fetch failed for {station_label(station_id)} on {requested_day.isoformat()}: {error}."
-                )
-                source_files.append(
-                    {
-                        "name": source_name,
-                        "missing": True,
-                        "missing_reason": "error",
-                        "source_kind": "live-s3",
-                        "source_url": object_url,
-                        "row_count": 0,
-                        "modified_at_utc": None,
-                        "etag": None,
-                        "station_id": station_id,
-                        "requested_day_utc": requested_day.isoformat(),
-                        "error": str(error),
-                    }
-                )
+            task_specs.append(
+                {
+                    "station_id": station_id,
+                    "day": requested_day,
+                    "label": safe_daily_source_label(requested_day),
+                    "url": build_daily_object_url(environment, station_id, requested_day),
+                }
+            )
+    if not task_specs:
+        return [], [], warnings, resolved_start_utc, resolved_end_utc, requested_days
 
+    source_entries: list[dict[str, Any] | None] = [None] * len(task_specs)
+    source_warnings: list[str | None] = [None] * len(task_specs)
+
+    def record_outcome(index: int, outcome: tuple[str, Any, Any]) -> None:
+        rows, entry, warning = process_fetch_outcome(task_specs[index], outcome)
+        if rows:
+            all_rows.extend(rows)
+        source_entries[index] = entry
+        source_warnings[index] = warning
+
+    deadline = time.monotonic() + REQUEST_DEADLINE_SECONDS
+    max_slots = max(1, min(int(UPSTREAM_MAX_CONCURRENCY), len(task_specs)))
+    executor = get_upstream_executor()
+    pending: dict[Future, tuple[int, float]] = {}
+    abandoned_slots = 0
+    submitted = 0
+
+    def submit_next() -> None:
+        nonlocal submitted
+        index = submitted
+        task_spec = task_specs[index]
+        submit_time = time.monotonic()
+        task_deadline = min(deadline, submit_time + UPSTREAM_OBJECT_TIMEOUT_SECONDS)
+        future = executor.submit(_run_fetch_task, task_spec["url"], task_deadline)
+        pending[future] = (index, task_deadline)
+        submitted += 1
+
+    while submitted < len(task_specs) and len(pending) + abandoned_slots < max_slots:
+        submit_next()
+
+    while pending:
+        now = time.monotonic()
+        if now >= deadline:
+            for future, (index, _) in list(pending.items()):
+                future.cancel()
+                record_outcome(index, ("error", UpstreamDeadlineExceeded("The request deadline was exceeded.")))
+            pending.clear()
+            break
+
+        next_task_deadline = min(task_deadline for _, task_deadline in pending.values())
+        wait_timeout = max(min(next_task_deadline, deadline) - now, 0.0)
+        done, _ = wait(list(pending.keys()), timeout=wait_timeout, return_when=FIRST_COMPLETED)
+        now = time.monotonic()
+
+        for future in done:
+            index, _ = pending.pop(future)
+            try:
+                outcome = future.result()
+            except Exception as error:
+                outcome = ("error", error)
+            record_outcome(index, outcome)
+            if submitted < len(task_specs) and len(pending) + abandoned_slots < max_slots and now < deadline:
+                submit_next()
+
+        for future, (index, task_deadline) in list(pending.items()):
+            if now < task_deadline:
+                continue
+            pending.pop(future)
+            if not future.cancel():
+                abandoned_slots += 1
+            timeout_error = (
+                UpstreamDeadlineExceeded("The request deadline was exceeded.")
+                if now >= deadline or task_deadline >= deadline
+                else UpstreamTimeoutError("The upstream telemetry request timed out.")
+            )
+            record_outcome(index, ("error", timeout_error))
+
+        while submitted < len(task_specs) and len(pending) + abandoned_slots < max_slots and time.monotonic() < deadline:
+            submit_next()
+
+    skipped_deadline = 0
+    skipped_timeout = 0
+    for index in range(submitted, len(task_specs)):
+        if time.monotonic() >= deadline:
+            skipped_deadline += 1
+            message = "The request time limit was reached before this daily file could be retrieved."
+        else:
+            skipped_timeout += 1
+            message = "Live retrieval stopped after an upstream timeout before this daily file could be retrieved."
+        source_entries[index] = missing_source_entry(task_specs[index], "error", message)
+
+    warnings.extend(warning for warning in source_warnings if warning)
+    if skipped_deadline:
+        warnings.append("Live telemetry retrieval reached the request time limit, so results are partial for this window.")
+        LOGGER.warning("Telemetry retrieval reached request deadline; %s daily files were not attempted.", skipped_deadline)
+    if skipped_timeout:
+        warnings.append("Live telemetry retrieval stopped after upstream timeouts, so results are partial for this window.")
+        LOGGER.warning("Telemetry retrieval stopped after upstream timeouts; %s daily files were not attempted.", skipped_timeout)
+
+    source_files = [entry for entry in source_entries if entry is not None]
     all_rows.sort(key=lambda item: (item["thing_name"] or "", item["event_timestamp_utc"] or ""))
     return all_rows, source_files, warnings, resolved_start_utc, resolved_end_utc, requested_days
 
@@ -793,7 +1329,7 @@ def build_payload(
             f"from {missing_days[0]} through {missing_days[-1]}."
         )
 
-    current_utc_day = datetime.now(timezone.utc).date().isoformat()
+    current_utc_day = utc_now().date().isoformat()
     for source in source_files:
         station_id = source.get("station_id")
         if (
@@ -816,8 +1352,8 @@ def build_payload(
         if lag_seconds > STALE_SOURCE_THRESHOLD_SECONDS:
             warnings.append(
                 f"{station_label(station_id)} latest row is {format_duration(lag_seconds)} older than the current "
-                "daily S3 telemetry object Last-Modified time. The dashboard is pulling the current UTC partition, "
-                "but the object contents appear stale."
+                "daily telemetry file's last-modified time. The dashboard is using the current UTC day's file, "
+                "but the file contents appear stale."
             )
 
     selected_station_label = "All stations" if station == "all" else station_label(station)
@@ -834,7 +1370,7 @@ def build_payload(
         "The module treats the CSVs as already-engineered measurements and does not apply additional transform logic.",
         "Rows with `-9999` are treated as missing values and omitted from cards, charts, and wind products.",
         "Fields in `debug_json` are still merged into the row when present, but the interface only renders the active public metric set.",
-        "The API loads station telemetry from UTC-partitioned daily S3 CSV objects and does not use a local CSV fallback.",
+        "The API loads station telemetry from UTC-partitioned daily CSV files and does not use a local CSV fallback.",
         "Longer ranges are protected by server-enforced minimum chart resolutions before rows are sent to the browser.",
         "Albedo is only reported when shortwave downwelling exceeds 20 W/m2 so low-light and nighttime ratios do not pollute the chart.",
     ]
@@ -872,7 +1408,7 @@ def build_payload(
         "profile": {
             "profile_id": "rmbl-live-weather-module",
             "display_name": "RMBL Live Weather Module",
-            "description": "Direct parse of station UTC-partitioned S3 telemetry CSVs for the RMBL Data Hub weather module.",
+            "description": "Direct parse of station UTC-partitioned telemetry CSV files for the RMBL Data Hub weather module.",
             "assumptions": assumptions,
         },
         "metrics": METRIC_DEFINITIONS,
@@ -899,24 +1435,6 @@ def generate_windrose_png(directions: list[float], speeds: list[float]) -> bytes
     figure.savefig(output, format="png", bbox_inches="tight")
     plt.close(figure)
     return output.getvalue()
-
-
-def parse_telemetry_query(query: str) -> dict[str, Any]:
-    params = parse_qs(query)
-    environment = params.get("environment", [DEFAULT_ENVIRONMENT])[0] or DEFAULT_ENVIRONMENT
-    station = params.get("station", [DEFAULT_STATION])[0] or DEFAULT_STATION
-    range_name = params.get("range", ["24h"])[0] or "24h"
-    requested_resolution = params.get("resolution", [params.get("chartAverage", ["raw"])[0]])[0] or "raw"
-    start_utc = parse_iso_timestamp(params.get("start", [""])[0] or None)
-    end_utc = parse_iso_timestamp(params.get("end", [""])[0] or None)
-    return {
-        "environment": environment,
-        "station": station,
-        "range_name": range_name,
-        "requested_resolution": requested_resolution,
-        "start_utc": start_utc,
-        "end_utc": end_utc,
-    }
 
 
 def check_rate_limit(bucket: str, limit: int) -> int | None:
@@ -986,14 +1504,18 @@ def rate_limit_response(limit: int, bucket_name: str) -> Response | None:
     )
 
 
-def telemetry_payload_from_query(query: str) -> dict[str, Any]:
-    parsed_query = parse_telemetry_query(query)
+def telemetry_payload_from_query(
+    query: str,
+    parsed_query: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    if parsed_query is None:
+        parsed_query = parse_telemetry_query(query)
     return build_payload(
         parsed_query["environment"],
         parsed_query["station"],
         start_utc=parsed_query["start_utc"],
         end_utc=parsed_query["end_utc"],
-        range_name=parsed_query["range_name"],
+        range_name=parsed_query["range"],
         requested_resolution=parsed_query["requested_resolution"],
     )
 
@@ -1026,19 +1548,51 @@ def api_health() -> Response:
 
 @app.get("/api/telemetry")
 def api_telemetry() -> Response:
+    query = request_query_string()
+    try:
+        parsed_query = parse_telemetry_query(query)
+    except RequestValidationError as error:
+        return json_response({"error": str(error)}, status_code=400)
+
     limited = rate_limit_response(TELEMETRY_RATE_LIMIT, "telemetry")
     if limited is not None:
         return limited
-    return json_response(telemetry_payload_from_query(request_query_string()))
+
+    try:
+        payload = telemetry_payload_from_query(query, parsed_query)
+        return json_response(payload)
+    except RequestValidationError as error:
+        return json_response({"error": str(error)}, status_code=400)
+    except Exception:
+        app.logger.exception("Unexpected telemetry API failure")
+        return json_response(
+            {"error": "The telemetry service encountered an unexpected error."},
+            status_code=500,
+        )
 
 
 @app.get("/api/windrose")
 def api_windrose() -> Response:
+    query = request_query_string()
+    try:
+        parsed_query = parse_telemetry_query(query)
+    except RequestValidationError as error:
+        return json_response({"error": str(error)}, status_code=400)
+
     limited = rate_limit_response(WINDROSE_RATE_LIMIT, "windrose")
     if limited is not None:
         return limited
 
-    payload = telemetry_payload_from_query(request_query_string())
+    try:
+        payload = telemetry_payload_from_query(query, parsed_query)
+    except RequestValidationError as error:
+        return json_response({"error": str(error)}, status_code=400)
+    except Exception:
+        app.logger.exception("Unexpected wind rose telemetry API failure")
+        return json_response(
+            {"error": "The wind rose service encountered an unexpected error."},
+            status_code=500,
+        )
     chart_rows = payload.get("rows", [])
 
     directions: list[float] = []
@@ -1063,18 +1617,31 @@ def api_windrose() -> Response:
 
     try:
         image_bytes = generate_windrose_png(directions, speeds)
-    except ImportError as error:
+    except ImportError:
+        app.logger.exception("Wind rose dependencies are unavailable")
         return json_response(
-            {"error": f"Wind rose dependencies are not installed on the server: {error}"},
+            {"error": "Wind rose generation is unavailable on the server."},
             status_code=500,
         )
-    except Exception as error:
-        return json_response({"error": f"Wind rose generation failed: {error}"}, status_code=500)
+    except Exception:
+        app.logger.exception("Wind rose generation failed")
+        return json_response({"error": "Wind rose generation failed."}, status_code=500)
 
     return png_response(image_bytes)
 
 
+def configure_logging() -> None:
+    level_name = os.getenv("RMBL_LOG_LEVEL", "INFO").upper()
+    level = getattr(logging, level_name, logging.INFO)
+    logging.basicConfig(
+        level=level,
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+    )
+    LOGGER.setLevel(level)
+
+
 def run_server(host: str, port: int) -> None:
+    configure_logging()
     print(f"Dashboard available at http://{host}:{port}")
     app.run(host=host, port=port, debug=False, use_reloader=False, threaded=True)
 

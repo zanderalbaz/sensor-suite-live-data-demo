@@ -4,8 +4,12 @@ from __future__ import annotations
 import csv
 import io
 import json
+import os
+import subprocess
+import sys
+import time
 import unittest
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 from unittest.mock import patch
 from urllib.error import HTTPError, URLError
 
@@ -91,6 +95,10 @@ def telemetry_params(
     **extra: str,
 ) -> dict[str, str]:
     params = {"start": start, "end": end}
+    if "range" not in extra and not (
+        start == "2026-12-01T00:00:00Z" and end == "2026-12-01T23:59:59Z"
+    ):
+        params["range"] = "custom"
     if station_id is not None:
         params["station"] = station_id
     params.update(extra)
@@ -489,14 +497,14 @@ class ContractAndWindroseTests(FlaskAppTestCase):
             "name",
             "missing",
             "source_kind",
-            "source_url",
             "row_count",
             "modified_at_utc",
-            "etag",
             "station_id",
             "requested_day_utc",
         ):
             self.assertIn(key, source)
+        self.assertNotIn("source_url", source)
+        self.assertNotIn("etag", source)
         self.assertIsInstance(source["missing"], bool)
         self.assertIsInstance(source["row_count"], int)
         self.assertTrue(
@@ -782,45 +790,27 @@ class SecurityAndQueryParameterTests(FlaskAppTestCase):
         self.assertFalse(explicit_metadata["resolution_auto_coarsened"])
         self.assertEqual(len(fetcher.calls), 2)
 
-    def test_range_alias_all_station_and_environment_parameters(self) -> None:
-        fixtures = {
-            **basic_fixture(
-                STATION_001,
-                "2026-12-01",
-                [{"event_timestamp_utc": "2026-12-01T12:00:00Z", "wind_speed": 4.0}],
-            ),
-            **basic_fixture(
-                STATION_002,
-                "2026-12-01",
-                [{"event_timestamp_utc": "2026-12-01T12:00:00Z", "wind_speed": 15.5}],
-            ),
-        }
-        fetcher = StubFetcher(fixtures)
-        params = telemetry_params(STATION_001, "2026-12-01T00:00:00Z", "2026-12-01T23:59:59Z")
-        params.update({"station": "all", "range": "all", "environment": "prod"})
-        with patch.object(server, "fetch_live_csv_text", new=fetcher):
-            response = self.client.get("/api/telemetry", query_string=params)
-        self.assertEqual(response.status_code, 200)
-        metadata = response.get_json()["metadata"]
-        self.assertEqual(metadata["station"], "all")
-        self.assertEqual(metadata["station_label"], "All stations")
-        self.assertEqual(metadata["environment"], "prod")
-        self.assertEqual(metadata["range_preset"], "all")
-        self.assertEqual(metadata["requested_resolution"], "raw")
-        self.assertEqual(metadata["minimum_resolution"], "3h")
-        self.assertEqual(metadata["applied_resolution"], "3h")
-        self.assertTrue(metadata["resolution_auto_coarsened"])
-        self.assertCountEqual(
-            fetcher.calls,
-            [
-                fixture_url(STATION_001, "2026-12-01"),
-                fixture_url(STATION_002, "2026-12-01"),
-            ],
-        )
-        self.assertEqual(
-            {station["id"] for station in metadata["available_stations"]},
-            {STATION_001, STATION_002},
-        )
+    def test_obsolete_year_to_date_range_and_station_all_rejection(self) -> None:
+        with patch.object(
+            server,
+            "fetch_live_csv_text",
+            side_effect=AssertionError("rejected range and station values must not fetch"),
+        ) as rejected_fetch:
+            for params in (
+                {"station": STATION_001, "range": "all"},
+                {
+                    "station": STATION_001,
+                    "range": "all",
+                    "start": "2026-01-01T00:00:00Z",
+                    "end": "2026-01-08T00:00:00Z",
+                },
+                {"station": "all", "range": "90d"},
+            ):
+                with self.subTest(params=params):
+                    response = self.client.get("/api/telemetry", query_string=params)
+                    self.assertEqual(response.status_code, 400)
+                    self.assertIn("error", response.get_json())
+        self.assertEqual(rejected_fetch.call_count, 0)
 
     def test_default_query_parameters_preserved(self) -> None:
         default_station = server.DEFAULT_STATION
@@ -882,6 +872,360 @@ class SecurityAndQueryParameterTests(FlaskAppTestCase):
                 self.assertNotIn(forwarded_ip, key)
         self.assertIsNotNone(second.headers.get("Retry-After"))
         self.assert_no_store_headers(second)
+
+
+class WorkloadBoundsTests(FlaskAppTestCase):
+    def test_rejected_requests_perform_zero_fetches(self) -> None:
+        rejected_queries = [
+            "station=all&range=24h",
+            "station=rut241-station-999&range=24h",
+            "station=rut241-station-001&environment=dev&range=24h",
+            "station=rut241-station-001&range=bogus",
+            "station=rut241-station-001&range=24h&resolution=bogus",
+            "station=rut241-station-001&range=24h&timezone=Not/AZone",
+            "station=rut241-station-001&range=24h&unexpected=1",
+            "station=rut241-station-001&range=24h&_=%ZZ",
+            "station=rut241-station-001&range=24h&_=%FF",
+            "station=rut241-station-001&station=rut241-station-002&range=24h",
+            "range=24h&resolution=raw&resolution=5m",
+            "range=custom&start=2026-01-01T00:00:00&end=2026-01-02T00:00:00Z",
+            "range=custom&start=2026-01-02T00:00:00Z&end=2026-01-01T00:00:00Z",
+            "range=custom&start=2026-01-01T00:00:00Z",
+            "range=custom&timezone=America/Denver&start=2026-01-01T07:00:00Z&end=2026-02-01T06:59:59Z",
+            "range=custom&timezone=America/Denver&start=2024-01-01T07:00:00Z&end=2025-01-01T06:59:59Z",
+            "range=6h&start=2026-01-01T00:00:00Z&end=2026-01-08T00:00:00Z",
+            "range=24h&start=2026-01-01T00:00:00Z&end=2026-01-08T00:00:00Z",
+            "range=all",
+            "range=all&start=2026-01-01T00:00:00Z&end=2026-01-08T00:00:00Z",
+            "range=90d&start=2025-01-01T00:00:00Z&end=2025-04-01T00:00:00Z",
+            "range=90d&start=2026-01-01T00:00:00Z",
+            "range=90d&start=2026-01-01T00:00:00Z&end=2026-01-08T00:00:00Z",
+        ]
+        with patch.object(
+            server,
+            "fetch_live_csv_text",
+            side_effect=AssertionError("rejected requests must not perform upstream fetches"),
+        ) as fetch:
+            for query in rejected_queries:
+                with self.subTest(query=query):
+                    response = self.client.get(f"/api/telemetry?{query}")
+                    self.assertEqual(response.status_code, 400)
+                    self.assertIn("error", response.get_json())
+            self.assertEqual(fetch.call_count, 0)
+
+    def test_custom_thirty_local_days_spans_thirty_one_utc_objects(self) -> None:
+        fetcher = StubFetcher({})
+        params = {
+            "station": STATION_001,
+            "range": "custom",
+            "timezone": "America/Denver",
+            "start": "2026-01-01T07:00:00Z",
+            "end": "2026-01-31T06:59:59Z",
+        }
+        with patch.object(server, "fetch_live_csv_text", new=fetcher):
+            response = self.client.get("/api/telemetry", query_string=params)
+        self.assertEqual(response.status_code, 200)
+        metadata = response.get_json()["metadata"]
+        self.assertEqual(metadata["requested_day_count"], 31)
+        self.assertEqual(metadata["requested_start_timestamp_utc"], "2026-01-01T07:00:00Z")
+        self.assertEqual(metadata["requested_end_timestamp_utc"], "2026-01-31T06:59:59Z")
+        self.assertEqual(len(fetcher.calls), 31)
+        self.assertEqual(
+            {url.rsplit("/", 1)[-1] for url in fetcher.calls},
+            {f"telemetry_2026-01-{day:02d}.csv" for day in range(1, 32)},
+        )
+
+    def test_thirty_day_preset_spans_thirty_one_utc_files(self) -> None:
+        fetcher = StubFetcher({})
+        fixed_now = datetime(2026, 1, 31, 12, 0, 0, tzinfo=timezone.utc)
+        with patch.object(server, "fetch_live_csv_text", new=fetcher), patch.object(
+            server, "utc_now", return_value=fixed_now
+        ):
+            response = self.client.get(
+                "/api/telemetry",
+                query_string={
+                    "station": STATION_001,
+                    "range": "30d",
+                    "resolution": "raw",
+                },
+            )
+        self.assertEqual(response.status_code, 200)
+        metadata = response.get_json()["metadata"]
+        self.assertEqual(metadata["requested_start_timestamp_utc"], "2026-01-01T12:00:00Z")
+        self.assertEqual(metadata["requested_end_timestamp_utc"], "2026-01-31T12:00:00Z")
+        self.assertEqual(metadata["requested_day_count"], 31)
+        self.assertEqual(metadata["minimum_resolution"], "1h")
+        self.assertEqual(metadata["applied_resolution"], "1h")
+        self.assertEqual(len(fetcher.calls), 31)
+        self.assertEqual(
+            {url.rsplit("/", 1)[-1] for url in fetcher.calls},
+            {f"telemetry_2026-01-{day:02d}.csv" for day in range(1, 32)},
+        )
+
+    def test_seven_day_dst_window_uses_local_midnight_bounds(self) -> None:
+        fetcher = StubFetcher({})
+        params = {
+            "station": STATION_001,
+            "range": "custom",
+            "timezone": "America/Denver",
+            "start": "2026-03-07T07:00:00Z",
+            "end": "2026-03-14T05:59:59Z",
+            "resolution": "raw",
+        }
+        with patch.object(server, "fetch_live_csv_text", new=fetcher):
+            response = self.client.get("/api/telemetry", query_string=params)
+        self.assertEqual(response.status_code, 200)
+        metadata = response.get_json()["metadata"]
+        self.assertEqual(metadata["requested_start_timestamp_utc"], "2026-03-07T07:00:00Z")
+        self.assertEqual(metadata["requested_end_timestamp_utc"], "2026-03-14T05:59:59Z")
+        self.assertEqual(metadata["requested_day_count"], 8)
+        self.assertEqual(metadata["minimum_resolution"], "15m")
+        self.assertEqual(metadata["applied_resolution"], "15m")
+        self.assertTrue(metadata["resolution_auto_coarsened"])
+        self.assertEqual(len(fetcher.calls), 8)
+
+    def test_custom_thirty_days_crossing_spring_dst(self) -> None:
+        fetcher = StubFetcher({})
+        params = {
+            "station": STATION_001,
+            "range": "custom",
+            "timezone": "America/Denver",
+            "start": "2026-03-07T07:00:00Z",
+            "end": "2026-04-06T05:59:59Z",
+        }
+        with patch.object(server, "fetch_live_csv_text", new=fetcher):
+            response = self.client.get("/api/telemetry", query_string=params)
+        self.assertEqual(response.status_code, 200)
+        metadata = response.get_json()["metadata"]
+        self.assertEqual(metadata["requested_day_count"], 31)
+        self.assertEqual(metadata["minimum_resolution"], "1h")
+        self.assertEqual(len(fetcher.calls), 31)
+
+    def test_custom_thirty_days_crossing_autumn_dst(self) -> None:
+        fetcher = StubFetcher({})
+        params = {
+            "station": STATION_001,
+            "range": "custom",
+            "timezone": "America/Denver",
+            "start": "2026-10-25T06:00:00Z",
+            "end": "2026-11-24T06:59:59Z",
+        }
+        with patch.object(server, "fetch_live_csv_text", new=fetcher):
+            response = self.client.get("/api/telemetry", query_string=params)
+        self.assertEqual(response.status_code, 200)
+        metadata = response.get_json()["metadata"]
+        self.assertEqual(metadata["requested_day_count"], 31)
+        self.assertEqual(metadata["minimum_resolution"], "3h")
+        self.assertEqual(len(fetcher.calls), 31)
+
+    def test_custom_thirty_one_local_days_rejected_with_zero_fetches(self) -> None:
+        params = {
+            "station": STATION_001,
+            "range": "custom",
+            "timezone": "America/Denver",
+            "start": "2026-01-01T07:00:00Z",
+            "end": "2026-02-01T06:59:59Z",
+        }
+        with patch.object(
+            server,
+            "fetch_live_csv_text",
+            side_effect=AssertionError("31-day custom range must be rejected before fetching"),
+        ) as fetch:
+            response = self.client.get("/api/telemetry", query_string=params)
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("30 local calendar days", response.get_json()["error"])
+        self.assertEqual(fetch.call_count, 0)
+
+    def test_ninety_day_preset_spans_ninety_one_utc_objects(self) -> None:
+        fetcher = StubFetcher({})
+        fixed_now = datetime(2026, 3, 31, 23, 59, 59, tzinfo=timezone.utc)
+        with patch.object(server, "fetch_live_csv_text", new=fetcher), patch.object(
+            server, "utc_now", return_value=fixed_now
+        ):
+            response = self.client.get(
+                "/api/telemetry",
+                query_string={
+                    "station": STATION_001,
+                    "range": "90d",
+                    "timezone": "America/Denver",
+                    "resolution": "raw",
+                },
+            )
+        self.assertEqual(response.status_code, 200)
+        metadata = response.get_json()["metadata"]
+        self.assertEqual(metadata["range_preset"], "90d")
+        self.assertEqual(metadata["requested_start_timestamp_utc"], "2025-12-31T23:59:59Z")
+        self.assertEqual(metadata["requested_end_timestamp_utc"], "2026-03-31T23:59:59Z")
+        self.assertEqual(metadata["requested_day_count"], 91)
+        self.assertEqual(metadata["minimum_resolution"], "3h")
+        self.assertEqual(metadata["applied_resolution"], "3h")
+        self.assertTrue(metadata["resolution_auto_coarsened"])
+        self.assertEqual(len(fetcher.calls), 91)
+        expected_days = {
+            (date(2025, 12, 31) + timedelta(days=offset)).isoformat()
+            for offset in range(91)
+        }
+        self.assertEqual(
+            {url.rsplit("/", 1)[-1] for url in fetcher.calls},
+            {f"telemetry_{day}.csv" for day in expected_days},
+        )
+
+
+    def test_ninety_day_preset_rejects_historical_bounds_and_preserves_clock_skew(self) -> None:
+        fixed_now = datetime(2026, 3, 31, 23, 59, 59, tzinfo=timezone.utc)
+        with patch.object(
+            server,
+            "fetch_live_csv_text",
+            side_effect=AssertionError("historical 90-day bounds must be rejected before fetching"),
+        ) as rejected_fetch:
+            rejected = self.client.get(
+                "/api/telemetry",
+                query_string={
+                    "station": STATION_001,
+                    "range": "90d",
+                    "start": "2025-01-01T00:00:00Z",
+                    "end": "2025-04-01T00:00:00Z",
+                },
+            )
+        self.assertEqual(rejected.status_code, 400)
+        self.assertIn("rolling 90-day window", rejected.get_json()["error"])
+        self.assertEqual(rejected_fetch.call_count, 0)
+
+        fetcher = StubFetcher({})
+        with patch.object(server, "fetch_live_csv_text", new=fetcher), patch.object(
+            server, "utc_now", return_value=fixed_now
+        ):
+            accepted = self.client.get(
+                "/api/telemetry",
+                query_string={
+                    "station": STATION_001,
+                    "range": "90d",
+                    "start": "2026-01-01T00:00:44Z",
+                    "end": "2026-04-01T00:00:44Z",
+                },
+            )
+        self.assertEqual(accepted.status_code, 200)
+        metadata = accepted.get_json()["metadata"]
+        self.assertEqual(metadata["requested_start_timestamp_utc"], "2026-01-01T00:00:44Z")
+        self.assertEqual(metadata["requested_end_timestamp_utc"], "2026-04-01T00:00:44Z")
+        self.assertEqual(len(fetcher.calls), 91)
+
+    def test_shorter_predefined_ranges_preserved(self) -> None:
+        fixed_now = datetime(2026, 1, 31, 12, 0, 0, tzinfo=timezone.utc)
+        expected = {
+            "6h": (1, "raw", False),
+            "24h": (2, "raw", False),
+            "72h": (4, "5m", True),
+            "7d": (8, "15m", True),
+            "30d": (31, "1h", True),
+        }
+        for preset, (expected_days, minimum_resolution, auto_coarsened) in expected.items():
+            with self.subTest(preset=preset):
+                fetcher = StubFetcher({})
+                with patch.object(server, "fetch_live_csv_text", new=fetcher), patch.object(
+                    server, "utc_now", return_value=fixed_now
+                ):
+                    response = self.client.get(
+                        "/api/telemetry",
+                        query_string={
+                            "station": STATION_001,
+                            "range": preset,
+                            "resolution": "raw",
+                        },
+                    )
+                self.assertEqual(response.status_code, 200)
+                metadata = response.get_json()["metadata"]
+                self.assertEqual(metadata["range_preset"], preset)
+                self.assertEqual(metadata["requested_day_count"], expected_days)
+                self.assertEqual(metadata["minimum_resolution"], minimum_resolution)
+                self.assertEqual(metadata["applied_resolution"], minimum_resolution)
+                self.assertEqual(metadata["resolution_auto_coarsened"], auto_coarsened)
+                self.assertEqual(len(fetcher.calls), expected_days)
+
+    def test_range_fetch_ceiling_env_cannot_exceed_ninety_one(self) -> None:
+        self.assertEqual(server.MAX_RANGE_FETCH_DAYS, 91)
+        env = dict(os.environ)
+        env["RMBL_MAX_RANGE_FETCH_DAYS"] = "367"
+        completed = subprocess.run(
+            [sys.executable, "-c", "import server; print(server.MAX_RANGE_FETCH_DAYS)"],
+            capture_output=True,
+            text=True,
+            check=True,
+            env=env,
+            cwd=str(server.BASE_DIR),
+        )
+        self.assertEqual(completed.stdout.strip(), "91")
+
+    def test_custom_366_day_selection_still_rejected(self) -> None:
+        with patch.object(
+            server,
+            "fetch_live_csv_text",
+            side_effect=AssertionError("366-day custom range must be rejected before fetching"),
+        ) as custom_fetch:
+            custom_response = self.client.get(
+                "/api/telemetry",
+                query_string={
+                    "station": STATION_001,
+                    "range": "custom",
+                    "timezone": "America/Denver",
+                    "start": "2024-01-01T07:00:00Z",
+                    "end": "2025-01-01T06:59:59Z",
+                },
+            )
+        self.assertEqual(custom_response.status_code, 400)
+        self.assertIn("30 local calendar days", custom_response.get_json()["error"])
+        self.assertEqual(custom_fetch.call_count, 0)
+
+    def test_oversized_upstream_response_is_capped_and_sanitized(self) -> None:
+        large_csv = make_csv(
+            STATION_001,
+            [
+                {
+                    "event_timestamp_utc": "2026-12-01T12:00:00Z",
+                    "wind_speed": 5.0,
+                }
+            ],
+        )
+        fetcher = StubFetcher({fixture_url(STATION_001, "2026-12-01"): (large_csv, FIXTURE_HEADERS)})
+        with patch.object(server, "fetch_live_csv_text", new=fetcher), patch.object(
+            server, "MAX_DAILY_OBJECT_BYTES", 64
+        ):
+            response = self.client.get("/api/telemetry", query_string=telemetry_params())
+        self.assertEqual(response.status_code, 200)
+        body = response.get_data(as_text=True)
+        payload = response.get_json()
+        metadata = payload["metadata"]
+        self.assertEqual(metadata["source_mode"], "unavailable")
+        self.assertTrue(any("server size limit" in warning for warning in metadata["warnings"]))
+        self.assertEqual(metadata["source_files"][0]["missing_reason"], "error")
+        for marker in ("amazonaws", "rmbl-sensor-suite", "Traceback", "HTTPError", "fixture_url"):
+            self.assertNotIn(marker, body)
+
+    def test_delayed_upstream_response_stops_at_deadline(self) -> None:
+        def slow_fetch(url: str) -> tuple[str, dict[str, str]]:
+            time.sleep(0.3)
+            return make_csv(STATION_001, []), FIXTURE_HEADERS
+
+        with patch.object(server, "fetch_live_csv_text", new=slow_fetch), patch.object(
+            server, "UPSTREAM_OBJECT_TIMEOUT_SECONDS", 0.05
+        ), patch.object(server, "REQUEST_DEADLINE_SECONDS", 0.2):
+            started = time.monotonic()
+            response = self.client.get("/api/telemetry", query_string=telemetry_params())
+            elapsed = time.monotonic() - started
+        self.assertEqual(response.status_code, 200)
+        self.assertLess(elapsed, 1.5)
+        payload = response.get_json()
+        metadata = payload["metadata"]
+        self.assertEqual(metadata["source_mode"], "unavailable")
+        self.assertTrue(
+            any(
+                "timed out" in warning or "time limit" in warning
+                for warning in metadata["warnings"]
+            )
+        )
+        body = response.get_data(as_text=True)
+        for marker in ("amazonaws", "rmbl-sensor-suite", "Traceback", "slow_fetch"):
+            self.assertNotIn(marker, body)
 
 
 if __name__ == "__main__":

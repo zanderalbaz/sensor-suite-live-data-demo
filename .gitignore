@@ -7,3 +7,5 @@ Thumbs.db
 .venv/
 .env
 .pytest_cache/
+*_tmp.*
+check_*_out.txt

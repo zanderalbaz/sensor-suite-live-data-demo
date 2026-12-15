@@ -115,7 +115,7 @@
               <option value="72h">72 Hours</option>
               <option value="7d">7 Days</option>
               <option value="30d">30 Days</option>
-              <option value="all">Year to Date</option>
+              <option value="90d">90 Days</option>
               <option value="custom">Custom Range</option>
             </select>
           </label>
@@ -164,9 +164,9 @@
         </form>
 
         <div class="control-note">
-          The page updates in place every 5 minutes and on filter changes. The server fetches daily UTC objects like
-          <span class="mono">telemetry_YYYY-MM-DD.csv</span> and enforces minimum chart resolutions for longer windows
-          before rows are sent to the browser.
+          The page updates in place every 5 minutes and on filter changes. The server fetches daily UTC telemetry files
+          and enforces minimum chart resolutions for longer windows before rows are sent to the browser. Custom ranges
+          are limited to 30 local calendar days, inclusive.
         </div>
         <div id="resolution-guidance" class="resolution-guidance"></div>
       </section>

@@ -14,10 +14,13 @@ The format is based on Keep a Changelog and the project uses Semantic Versioning
 
 ### Changed
 
+- Hardened public telemetry queries with strict pre-fetch validation, authoritative server-resolved preset windows, 30-local-calendar-day custom ranges, rolling 90-day preset handling, bounded concurrent S3 retrieval with deadlines, and sanitized responses
+- Replaced the Year-to-Date preset (`range=all`) with a rolling 90-day preset (`range=90d`) capped at 91 UTC daily objects; legacy dashboard share links map `range=all` to `90 Days`, while direct API `range=all` requests are rejected
+- Added a local synthetic workload benchmark for the public telemetry ranges, including a 1-minute-density 90-day workload and host-memory safety monitoring
 - Reworked the dashboard into an RMBL Live Weather module aligned to the `data.rmbl.org` shell style
 - Formalized public metric names such as `Shortwave Downwelling`, `Longwave Downwelling`, `Relative Humidity`, and `Air Pressure`
 - Moved chart-resolution control to the server so longer ranges are aggregated before rows are returned to the browser
-- Enforced minimum chart resolutions by range: raw for `6h` and `24h`, `5m` for `72h`, `15m` for `7d`, `1h` for `30d`, and `3h` for `Year to Date`
+- Enforced minimum chart resolutions by range: raw for `6h` and `24h`, `5m` for `72h`, `15m` for `7d`, `1h` for `30d`, and `3h` for `90 Days`
 - Extended telemetry metadata to report requested versus applied resolution and raw versus returned row counts
 - Simplified the control surface by removing environment and polling controls and locking the module to in-place `prod` updates every 5 minutes
 - Replaced visible custom datetime inputs with a compact date-only custom range disclosure

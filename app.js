@@ -79,6 +79,10 @@ const RANGE_PRESET_DURATIONS_MS = {
   "72h": 72 * 60 * 60 * 1000,
   "7d": 7 * 24 * 60 * 60 * 1000,
   "30d": 30 * 24 * 60 * 60 * 1000,
+  "90d": 90 * 24 * 60 * 60 * 1000,
+};
+const LEGACY_RANGE_PRESET_ALIASES = {
+  all: "90d",
 };
 const RESOLUTION_ORDER = ["raw", "5m", "15m", "30m", "1h", "3h", "6h", "24h"];
 const RESOLUTION_LABELS = {
@@ -97,8 +101,9 @@ const RANGE_MINIMUM_RESOLUTION = {
   "72h": "5m",
   "7d": "15m",
   "30d": "1h",
-  all: "3h",
+  "90d": "3h",
 };
+const MAX_CUSTOM_CALENDAR_DAYS = 30;
 const CARD_ACCENTS = {
   SW_Downwelling: "#f05028",
   SW_Upwelling: "#ff7c3a",
@@ -353,16 +358,63 @@ function formatDateInputValueFromUtc(value) {
   return offsetDate(value, state.controls.utcOffset)?.toISOString().slice(0, 10) || "";
 }
 
-function startOfLocalYear(date) {
-  return new Date(localBoundary(formatDateInputValueFromUtc(date).slice(0, 4) + "-01-01"));
+function localCalendarDayCount(startDate, endDate) {
+  const startMs = Date.parse(`${startDate}T00:00:00Z`);
+  const endMs = Date.parse(`${endDate}T00:00:00Z`);
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs < startMs) {
+    return null;
+  }
+  return Math.round((endMs - startMs) / 86400000) + 1;
+}
+
+function addCalendarDaysIso(isoDate, days) {
+  const value = new Date(`${isoDate}T00:00:00Z`);
+  if (Number.isNaN(value.getTime())) {
+    return "";
+  }
+  value.setUTCDate(value.getUTCDate() + days);
+  return value.toISOString().slice(0, 10);
+}
+
+function customRangeInputBounds(startDate, endDate) {
+  return {
+    startMin: endDate ? addCalendarDaysIso(endDate, -(MAX_CUSTOM_CALENDAR_DAYS - 1)) : "",
+    startMax: endDate || "",
+    endMin: startDate || "",
+    endMax: startDate ? addCalendarDaysIso(startDate, MAX_CUSTOM_CALENDAR_DAYS - 1) : "",
+  };
+}
+
+function customRangeValidationMessage() {
+  if (state.controls.rangePreset !== "custom") {
+    return "";
+  }
+  const startDate = formatDateInputValueFromUtc(state.controls.customStartUtc);
+  const endDate = formatDateInputValueFromUtc(state.controls.customEndUtc);
+  if (!startDate || !endDate) {
+    return "Choose both a start date and an end date for a custom range.";
+  }
+  if (endDate < startDate) {
+    return "The end date must not be earlier than the start date.";
+  }
+  const dayCount = localCalendarDayCount(startDate, endDate);
+  if (dayCount === null) {
+    return "Choose valid start and end dates for the custom range.";
+  }
+  if (dayCount > MAX_CUSTOM_CALENDAR_DAYS) {
+    return `Custom ranges are limited to ${MAX_CUSTOM_CALENDAR_DAYS} local calendar days, inclusive.`;
+  }
+  return "";
+}
+
+function normalizeRangePresetValue(value) {
+  return Object.prototype.hasOwnProperty.call(LEGACY_RANGE_PRESET_ALIASES, value)
+    ? LEGACY_RANGE_PRESET_ALIASES[value]
+    : value;
 }
 
 function resolvedFetchBounds(preset = state.controls.rangePreset) {
   const now = new Date();
-
-  if (preset === "all") {
-    return { start: startOfLocalYear(now), end: now };
-  }
 
   if (preset === "custom") {
     let start = state.controls.customStartUtc ? new Date(state.controls.customStartUtc) : null;
@@ -499,6 +551,21 @@ function syncCustomRangeFromInputs() {
   }
   state.controls.customStartUtc = localDateInputToUtcStart(elements.rangeStartInput.value);
   state.controls.customEndUtc = localDateInputToUtcEnd(elements.rangeEndInput.value);
+  const startDate = elements.rangeStartInput.value;
+  const endDate = elements.rangeEndInput.value;
+  const bounds = customRangeInputBounds(startDate, endDate);
+  for (const [input, attribute, value] of [
+    [elements.rangeStartInput, "min", bounds.startMin],
+    [elements.rangeStartInput, "max", bounds.startMax],
+    [elements.rangeEndInput, "min", bounds.endMin],
+    [elements.rangeEndInput, "max", bounds.endMax],
+  ]) {
+    if (value) {
+      input.setAttribute(attribute, value);
+    } else {
+      input.removeAttribute(attribute);
+    }
+  }
   elements.customRangeSummary.textContent = formatCustomRangeSummary();
 }
 
@@ -1050,6 +1117,7 @@ function apiUrl() {
   params.set("station", state.controls.station);
   params.set("range", state.controls.rangePreset);
   params.set("resolution", state.controls.chartAverage);
+  params.set("timezone", state.controls.utcOffset);
   const { start, end } = resolvedFetchBounds();
   if (start) {
     params.set("start", utcDateToIsoString(start));
@@ -1125,13 +1193,14 @@ function syncInputsFromQueryString() {
   const customStartUtc = params.get("start");
   const customEndUtc = params.get("end");
   const tab = params.get("tab");
-  const utcOffset = params.get("utcOffset");
+  const utcOffset = params.get("timezone") || params.get("utcOffset");
 
   if (station) {
     elements.stationInput.value = station;
   }
-  if (rangeValue && [...elements.rangePresetInput.options].some((option) => option.value === rangeValue)) {
-    state.controls.rangePreset = rangeValue;
+  const normalizedRangeValue = normalizeRangePresetValue(rangeValue);
+  if (normalizedRangeValue && [...elements.rangePresetInput.options].some((option) => option.value === normalizedRangeValue)) {
+    state.controls.rangePreset = normalizedRangeValue;
   }
   if (resolution && RESOLUTION_ORDER.includes(resolution)) {
     state.controls.chartAverage = resolution;
@@ -1212,6 +1281,13 @@ async function renderWindRose() {
 
 async function loadTelemetry({ preserveMessages = false } = {}) {
   if (state.requestInFlight) {
+    return;
+  }
+
+  const customValidationError = customRangeValidationMessage();
+  if (customValidationError) {
+    setConnectionStatus("is-error", "Error");
+    updateStatusBar([{ level: "is-error", text: customValidationError }]);
     return;
   }
 
@@ -1321,7 +1397,7 @@ function initializeEvents() {
   if (hasUtcOffsetControl) {
     elements.utcOffsetInput.addEventListener("change", () => {
       syncControlsFromInputs();
-      if (["custom", "all"].includes(state.controls.rangePreset)) {
+      if (state.controls.rangePreset === "custom") {
         applyResolutionGuardrailFromInputs();
         loadTelemetry();
         return;
