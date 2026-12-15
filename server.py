@@ -11,12 +11,13 @@ import threading
 import time
 from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
-from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qs, quote, urlparse
+from urllib.parse import parse_qs, quote
 from urllib.request import Request, urlopen
+
+from flask import Flask, Response, request, send_from_directory
 
 BASE_DIR = Path(__file__).resolve().parent
 S3_BUCKET_BASE_URL = (
@@ -900,14 +901,22 @@ def generate_windrose_png(directions: list[float], speeds: list[float]) -> bytes
     return output.getvalue()
 
 
-def client_ip_from_handler(handler: SimpleHTTPRequestHandler) -> str:
-    forwarded_for = handler.headers.get("X-Forwarded-For")
-    if forwarded_for:
-        return forwarded_for.split(",")[0].strip()
-    real_ip = handler.headers.get("X-Real-IP")
-    if real_ip:
-        return real_ip.strip()
-    return getattr(handler, "client_address", ("unknown",))[0] or "unknown"
+def parse_telemetry_query(query: str) -> dict[str, Any]:
+    params = parse_qs(query)
+    environment = params.get("environment", [DEFAULT_ENVIRONMENT])[0] or DEFAULT_ENVIRONMENT
+    station = params.get("station", [DEFAULT_STATION])[0] or DEFAULT_STATION
+    range_name = params.get("range", ["24h"])[0] or "24h"
+    requested_resolution = params.get("resolution", [params.get("chartAverage", ["raw"])[0]])[0] or "raw"
+    start_utc = parse_iso_timestamp(params.get("start", [""])[0] or None)
+    end_utc = parse_iso_timestamp(params.get("end", [""])[0] or None)
+    return {
+        "environment": environment,
+        "station": station,
+        "range_name": range_name,
+        "requested_resolution": requested_resolution,
+        "start_utc": start_utc,
+        "end_utc": end_utc,
+    }
 
 
 def check_rate_limit(bucket: str, limit: int) -> int | None:
@@ -933,157 +942,141 @@ def check_rate_limit(bucket: str, limit: int) -> int | None:
     return None
 
 
-class DashboardHandler(SimpleHTTPRequestHandler):
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args, directory=str(BASE_DIR), **kwargs)
+app = Flask(__name__, static_folder=None)
 
-    def end_headers(self) -> None:
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Pragma", "no-cache")
-        self.send_header("Expires", "0")
-        super().end_headers()
 
-    def do_GET(self) -> None:
-        parsed = urlparse(self.path)
-        if parsed.path == "/api/telemetry":
-            self.handle_telemetry(parsed.query)
-            return
-        if parsed.path == "/api/windrose":
-            self.handle_windrose(parsed.query)
-            return
-        if parsed.path == "/api/health":
-            self.respond_json({"status": "ok", "generated_at_utc": iso_now()})
-            return
-        if parsed.path == "/":
-            self.path = "/index.html"
-        super().do_GET()
+@app.after_request
+def add_no_store_headers(response: Response) -> Response:
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Pragma"] = "no-cache"
+    response.headers["Expires"] = "0"
+    return response
 
-    def enforce_rate_limit(self, limit: int, bucket_name: str) -> bool:
-        ip = client_ip_from_handler(self)
-        retry_after = check_rate_limit(f"{bucket_name}:{ip}", limit)
-        if retry_after is None:
-            return False
 
-        self.respond_json(
-            {
-                "error": "Rate limit exceeded. Please wait a moment before requesting another large telemetry view.",
-            },
-            status_code=429,
-            extra_headers={"Retry-After": str(retry_after)},
+def json_response(
+    payload: dict[str, Any],
+    status_code: int = 200,
+    extra_headers: dict[str, str] | None = None,
+) -> Response:
+    encoded = json.dumps(payload).encode("utf-8")
+    headers = {"Content-Type": "application/json; charset=utf-8"}
+    headers.update(extra_headers or {})
+    return Response(encoded, status=status_code, headers=headers)
+
+
+def png_response(payload: bytes, status_code: int = 200) -> Response:
+    return Response(payload, status=status_code, headers={"Content-Type": "image/png"})
+
+
+def request_query_string() -> str:
+    return request.query_string.decode("utf-8", errors="replace")
+
+
+def rate_limit_response(limit: int, bucket_name: str) -> Response | None:
+    ip = request.remote_addr or "unknown"
+    retry_after = check_rate_limit(f"{bucket_name}:{ip}", limit)
+    if retry_after is None:
+        return None
+    return json_response(
+        {
+            "error": "Rate limit exceeded. Please wait a moment before requesting another large telemetry view.",
+        },
+        status_code=429,
+        extra_headers={"Retry-After": str(retry_after)},
+    )
+
+
+def telemetry_payload_from_query(query: str) -> dict[str, Any]:
+    parsed_query = parse_telemetry_query(query)
+    return build_payload(
+        parsed_query["environment"],
+        parsed_query["station"],
+        start_utc=parsed_query["start_utc"],
+        end_utc=parsed_query["end_utc"],
+        range_name=parsed_query["range_name"],
+        requested_resolution=parsed_query["requested_resolution"],
+    )
+
+
+@app.get("/")
+@app.get("/index.html")
+def serve_index() -> Response:
+    return send_from_directory(str(BASE_DIR), "index.html")
+
+
+@app.get("/app.js")
+def serve_app_js() -> Response:
+    return send_from_directory(str(BASE_DIR), "app.js")
+
+
+@app.get("/styles.css")
+def serve_styles_css() -> Response:
+    return send_from_directory(str(BASE_DIR), "styles.css")
+
+
+@app.get("/image.png")
+def serve_image_png() -> Response:
+    return send_from_directory(str(BASE_DIR), "image.png")
+
+
+@app.get("/api/health")
+def api_health() -> Response:
+    return json_response({"status": "ok", "generated_at_utc": iso_now()})
+
+
+@app.get("/api/telemetry")
+def api_telemetry() -> Response:
+    limited = rate_limit_response(TELEMETRY_RATE_LIMIT, "telemetry")
+    if limited is not None:
+        return limited
+    return json_response(telemetry_payload_from_query(request_query_string()))
+
+
+@app.get("/api/windrose")
+def api_windrose() -> Response:
+    limited = rate_limit_response(WINDROSE_RATE_LIMIT, "windrose")
+    if limited is not None:
+        return limited
+
+    payload = telemetry_payload_from_query(request_query_string())
+    chart_rows = payload.get("rows", [])
+
+    directions: list[float] = []
+    speeds: list[float] = []
+    for row in chart_rows:
+        direction = row.get("derived", {}).get("WindDirection")
+        speed = row.get("derived", {}).get("WindSpeed")
+        if direction is None or speed is None:
+            continue
+        direction_value = float(direction)
+        speed_value = float(speed)
+        if not (math.isfinite(direction_value) and math.isfinite(speed_value)) or speed_value < 0:
+            continue
+        directions.append(direction_value % 360)
+        speeds.append(speed_value)
+
+    if not directions:
+        return json_response(
+            {"error": "No valid wind rows were available to generate a wind rose for the selected filters."},
+            status_code=422,
         )
-        return True
 
-    def handle_telemetry(self, query: str) -> None:
-        if self.enforce_rate_limit(TELEMETRY_RATE_LIMIT, "telemetry"):
-            return
-
-        params = parse_qs(query)
-        environment = params.get("environment", [DEFAULT_ENVIRONMENT])[0] or DEFAULT_ENVIRONMENT
-        station = params.get("station", [DEFAULT_STATION])[0] or DEFAULT_STATION
-        range_name = params.get("range", ["24h"])[0] or "24h"
-        requested_resolution = params.get("resolution", [params.get("chartAverage", ["raw"])[0]])[0] or "raw"
-        start_utc = parse_iso_timestamp(params.get("start", [""])[0] or None)
-        end_utc = parse_iso_timestamp(params.get("end", [""])[0] or None)
-        payload = build_payload(
-            environment,
-            station,
-            start_utc=start_utc,
-            end_utc=end_utc,
-            range_name=range_name,
-            requested_resolution=requested_resolution,
+    try:
+        image_bytes = generate_windrose_png(directions, speeds)
+    except ImportError as error:
+        return json_response(
+            {"error": f"Wind rose dependencies are not installed on the server: {error}"},
+            status_code=500,
         )
-        self.respond_json(payload)
+    except Exception as error:
+        return json_response({"error": f"Wind rose generation failed: {error}"}, status_code=500)
 
-    def handle_windrose(self, query: str) -> None:
-        if self.enforce_rate_limit(WINDROSE_RATE_LIMIT, "windrose"):
-            return
-
-        params = parse_qs(query)
-        environment = params.get("environment", [DEFAULT_ENVIRONMENT])[0] or DEFAULT_ENVIRONMENT
-        station = params.get("station", [DEFAULT_STATION])[0] or DEFAULT_STATION
-        range_name = params.get("range", ["24h"])[0] or "24h"
-        requested_resolution = params.get("resolution", [params.get("chartAverage", ["raw"])[0]])[0] or "raw"
-        start_utc = parse_iso_timestamp(params.get("start", [""])[0] or None)
-        end_utc = parse_iso_timestamp(params.get("end", [""])[0] or None)
-        payload = build_payload(
-            environment,
-            station,
-            start_utc=start_utc,
-            end_utc=end_utc,
-            range_name=range_name,
-            requested_resolution=requested_resolution,
-        )
-        chart_rows = payload.get("rows", [])
-
-        directions: list[float] = []
-        speeds: list[float] = []
-        for row in chart_rows:
-            direction = row.get("derived", {}).get("WindDirection")
-            speed = row.get("derived", {}).get("WindSpeed")
-            if direction is None or speed is None:
-                continue
-            direction_value = float(direction)
-            speed_value = float(speed)
-            if not (math.isfinite(direction_value) and math.isfinite(speed_value)) or speed_value < 0:
-                continue
-            directions.append(direction_value % 360)
-            speeds.append(speed_value)
-
-        if not directions:
-            self.respond_json(
-                {"error": "No valid wind rows were available to generate a wind rose for the selected filters."},
-                status_code=422,
-            )
-            return
-
-        try:
-            image_bytes = generate_windrose_png(directions, speeds)
-        except ImportError as error:
-            self.respond_json(
-                {"error": f"Wind rose dependencies are not installed on the server: {error}"},
-                status_code=500,
-            )
-            return
-        except Exception as error:
-            self.respond_json({"error": f"Wind rose generation failed: {error}"}, status_code=500)
-            return
-
-        self.respond_png(image_bytes)
-
-    def respond_json(
-        self,
-        payload: dict[str, Any],
-        status_code: int = 200,
-        extra_headers: dict[str, str] | None = None,
-    ) -> None:
-        encoded = json.dumps(payload).encode("utf-8")
-        self.send_response(status_code)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(encoded)))
-        self.send_header("Cache-Control", "no-store")
-        for header_name, header_value in (extra_headers or {}).items():
-            self.send_header(header_name, header_value)
-        self.end_headers()
-        self.wfile.write(encoded)
-
-    def respond_png(self, payload: bytes, status_code: int = 200) -> None:
-        self.send_response(status_code)
-        self.send_header("Content-Type", "image/png")
-        self.send_header("Content-Length", str(len(payload)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(payload)
+    return png_response(image_bytes)
 
 
 def run_server(host: str, port: int) -> None:
-    server = ThreadingHTTPServer((host, port), DashboardHandler)
     print(f"Dashboard available at http://{host}:{port}")
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        server.server_close()
+    app.run(host=host, port=port, debug=False, use_reloader=False, threaded=True)
 
 
 def main() -> None:

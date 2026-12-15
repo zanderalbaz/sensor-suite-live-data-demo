@@ -50,10 +50,19 @@ Open `http://127.0.0.1:8000`.
 ### Local Python
 
 ```bash
+pip install -r requirements.txt
 python3 server.py
 ```
 
-Open `http://127.0.0.1:8000`.
+Open `http://127.0.0.1:8000`. The local entry point runs the Flask application with debug mode and the reloader disabled, binding to loopback by default.
+
+### Production Gunicorn
+
+```bash
+gunicorn --bind 0.0.0.0:8000 --workers 2 --threads 1 --timeout 30 server:app
+```
+
+The worker and timeout settings are initial defaults pending performance measurement.
 
 ## Configuration
 
@@ -107,7 +116,7 @@ When the limit is exceeded the server returns `429` plus `Retry-After`.
 
 ## Project Files
 
-- `server.py`: static file server plus `/api/telemetry`, `/api/windrose`, and `/api/health`
+- `server.py`: Flask WSGI application serving static assets plus `/api/telemetry`, `/api/windrose`, and `/api/health`
 - `index.html`: module markup
 - `app.js`: polling, controls, query-string state, chart rendering, and wind rose fetching
 - `styles.css`: Data Hub-style module styling
