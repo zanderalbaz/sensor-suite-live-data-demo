@@ -54,6 +54,13 @@ def env_positive_float(name: str, default: float) -> float:
     return value
 
 
+def env_flag(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() not in {"0", "false", "no", "off"}
+
+
 DEFAULT_ENVIRONMENT = os.getenv("RMBL_ENVIRONMENT", "prod")
 DEFAULT_STATION = os.getenv("RMBL_STATION", "rut241-station-001")
 DEFAULT_HOST = os.getenv("RMBL_HOST", "127.0.0.1")
@@ -62,6 +69,7 @@ STALE_SOURCE_THRESHOLD_SECONDS = env_int("RMBL_STALE_SOURCE_THRESHOLD_SECONDS", 
 MAX_RANGE_FETCH_DAYS = min(max(env_int("RMBL_MAX_RANGE_FETCH_DAYS", 91), 1), 91)
 RATE_LIMIT_WINDOW_SECONDS = max(env_int("RMBL_RATE_LIMIT_WINDOW_SECONDS", 60), 1)
 TELEMETRY_RATE_LIMIT = max(env_int("RMBL_TELEMETRY_RATE_LIMIT", 60), 1)
+APP_RATE_LIMIT_ENABLED = env_flag("RMBL_APP_RATE_LIMIT_ENABLED", True)
 WINDROSE_RATE_LIMIT = max(env_int("RMBL_WINDROSE_RATE_LIMIT", 30), 1)
 REQUEST_DEADLINE_SECONDS = env_positive_float("RMBL_REQUEST_DEADLINE_SECONDS", 25.0)
 UPSTREAM_OBJECT_TIMEOUT_SECONDS = env_positive_float("RMBL_UPSTREAM_OBJECT_TIMEOUT_SECONDS", 6.0)
@@ -1489,6 +1497,8 @@ def request_query_string() -> str:
 
 
 def rate_limit_response(limit: int, bucket_name: str) -> Response | None:
+    if not APP_RATE_LIMIT_ENABLED:
+        return None
     ip = request.remote_addr or "unknown"
     retry_after = check_rate_limit(f"{bucket_name}:{ip}", limit)
     if retry_after is None:

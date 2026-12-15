@@ -1,12 +1,90 @@
 name: sensor-suite-live-data-demo
 
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-hardening: &default-hardening
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+
 services:
-  dashboard:
-    build: .
-    ports:
-      - "8000:8000"
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: sensor-suite-live-data-demo-app:local
+    restart: unless-stopped
     environment:
       RMBL_HOST: 0.0.0.0
-      RMBL_PORT: 8000
+      RMBL_PORT: "8000"
       RMBL_ENVIRONMENT: prod
       RMBL_STATION: rut241-station-001
+      RMBL_APP_RATE_LIMIT_ENABLED: "0"
+      RMBL_LOG_LEVEL: INFO
+    expose:
+      - "8000"
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    <<: *default-hardening
+    logging: *default-logging
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3).read()"
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
+    deploy:
+      resources:
+        limits:
+          cpus: "1.5"
+          memory: 2048M
+        reservations:
+          cpus: "0.25"
+          memory: 256M
+
+  proxy:
+    build:
+      context: ./nginx
+      dockerfile: Dockerfile
+    image: sensor-suite-live-data-demo-proxy:local
+    restart: unless-stopped
+    depends_on:
+      app:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8080:8080"
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    <<: *default-hardening
+    logging: *default-logging
+    healthcheck:
+      test:
+        - CMD
+        - wget
+        - -q
+        - -O
+        - /dev/null
+        - "http://127.0.0.1:8081/healthz"
+      interval: 30s
+      timeout: 5s
+      start_period: 5s
+      retries: 3
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 128M
+        reservations:
+          cpus: "0.05"
+          memory: 16M

@@ -9,3 +9,6 @@ Thumbs.db
 .pytest_cache/
 *_tmp.*
 check_*_out.txt
+nginx/realip.prod.conf
+_cmd_out.txt
+_pip_out.txt

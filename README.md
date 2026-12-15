@@ -49,7 +49,10 @@ cd sensor-suite-live-data-demo
 docker compose up --build
 ```
 
-Open `http://127.0.0.1:8000`.
+Open `http://127.0.0.1:8080`. The Compose stack runs two hardened services: a
+Gunicorn-served Flask application (`app`) and an Nginx reverse proxy (`proxy`).
+The app port `8000` is exposed only on the internal Compose network and is never
+published to the host.
 
 ### Local Python
 
@@ -63,10 +66,72 @@ Open `http://127.0.0.1:8000`. The local entry point runs the Flask application w
 ### Production Gunicorn
 
 ```bash
-gunicorn --bind 0.0.0.0:8000 --workers 2 --threads 1 --timeout 30 server:app
+gunicorn --config gunicorn.conf.py server:app
 ```
 
-The worker and timeout settings are initial defaults pending performance measurement.
+The container uses two synchronous workers, one thread per worker, and a
+provisional 60-second worker timeout. The application keeps its 25-second
+upstream retrieval deadline; the 60-second Gunicorn timeout and 70-second Nginx
+upstream timeout leave room for post-processing on the 90-day workload, whose
+benchmark peaked at 27.3 seconds and 785 MB process memory. Nginx and Gunicorn
+both log to stdout/stderr, and the Compose logging driver rotates logs.
+
+## Docker Deployment
+
+`compose.yaml` defines exactly two services:
+
+- `app`: non-root Gunicorn process built from `Dockerfile`, listening on
+  `0.0.0.0:8000` inside the container only, with an `/api/health` container
+  healthcheck, a read-only root filesystem, tmpfs-backed `/tmp`, all Linux
+  capabilities dropped, and resource limits (1.5 CPU / 2 GB memory).
+- `proxy`: unprivileged Nginx built from `nginx/Dockerfile`, the sole ingress,
+  publishing `127.0.0.1:8080` locally with a 0.5 CPU / 128 MB limit. It is
+  read-only with tmpfs `/tmp`, drops all capabilities, and checks its internal
+  `127.0.0.1:8081/healthz` listener.
+
+The proxy exposes only `/`, `/index.html`, `/app.js`, `/styles.css`,
+`/image.png`, and `/api/telemetry`. `/api/windrose`, `/api/health`, source
+files, documentation, configuration, tests, and unknown routes return `404`;
+non-GET/HEAD methods return `405`. API responses keep `Cache-Control: no-store`.
+
+Nginx applies shared rate limits to `/api/telemetry` and returns JSON `429`
+responses with `Retry-After: 10`:
+
+- Per viewer: 60 requests/minute, burst of 10, at most 4 concurrent requests.
+- Aggregate: 5 requests/second, burst of 10, at most 8 concurrent requests.
+- Static assets are exempt.
+
+Because Nginx owns rate limiting in the Compose deployment and only sees Gunicorn
+as its peer, `RMBL_APP_RATE_LIMIT_ENABLED=0` disables the redundant per-process
+limiter in Compose. Standalone `python3 server.py` or direct Gunicorn runs keep
+the application-level limiter enabled by default.
+
+### Client Address Modes
+
+- Local/default mode: `nginx/realip.conf` trusts no proxy ranges, so Nginx
+  ignores incoming forwarding headers and uses the direct peer address. Before
+  proxying, Nginx replaces `X-Forwarded-For` and `X-Real-IP` with that address
+  and strips other forwarding headers.
+- Production/CloudFront mode: `compose.prod.yaml` publishes port `80` (not
+  `127.0.0.1:8080`) and mounts `nginx/realip.prod.conf` over
+  `/etc/nginx/realip.conf`. Copy `nginx/realip.prod.conf.example` and populate
+  only verified CloudFront origin-facing CIDRs with `real_ip_header
+  X-Forwarded-For;` and `real_ip_recursive off;`. Startup fails if no range is
+  configured, if a wildcard `0.0.0.0/0` or `::/0` is supplied, or if the required
+  directives are missing. Do not commit the operator file.
+
+```bash
+cp nginx/realip.prod.conf.example nginx/realip.prod.conf
+# Edit nginx/realip.prod.conf with verified CloudFront origin-facing ranges.
+docker compose -f compose.yaml -f compose.prod.yaml up -d --build
+```
+
+`compose.prod.yaml` uses the Compose `!override` YAML tag, so Docker Compose v2.24.0
+or newer is required for the production configuration.
+
+The production listener is intentionally plain HTTP on port 80 and must be
+restricted to CloudFront's service-managed security group; TLS is terminated by
+CloudFront and no HTTPS listener is configured in Nginx.
 
 ## Configuration
 
@@ -81,7 +146,8 @@ The app supports these environment variables:
 - `RMBL_RATE_LIMIT_WINDOW_SECONDS`
 - `RMBL_TELEMETRY_RATE_LIMIT`
 - `RMBL_WINDROSE_RATE_LIMIT`
-- `RMBL_REQUEST_DEADLINE_SECONDS` (default `25`, below the 30-second Gunicorn timeout)
+- `RMBL_APP_RATE_LIMIT_ENABLED` (default enabled; Compose sets `0` because Nginx enforces shared limits)
+- `RMBL_REQUEST_DEADLINE_SECONDS` (default `25`, below the 60-second Gunicorn timeout)
 - `RMBL_UPSTREAM_OBJECT_TIMEOUT_SECONDS` (default `6`)
 - `RMBL_UPSTREAM_MAX_CONCURRENCY` (default `4`)
 - `RMBL_MAX_DAILY_OBJECT_BYTES` (provisional default `5242880` / 5 MiB per daily CSV)
@@ -124,7 +190,12 @@ Two same-origin API endpoints are protected by lightweight in-memory rate limiti
 - `/api/telemetry`: general live telemetry requests
 - `/api/windrose`: legacy server-rendered PNG endpoint retained for local comparison; the dashboard no longer calls it
 
-When the limit is exceeded the server returns `429` plus `Retry-After`.
+When the limit is exceeded the standalone server returns `429` plus
+`Retry-After`. In the Compose deployment Nginx enforces shared per-viewer and
+aggregate limits at the proxy and returns `429` plus a meaningful `Retry-After`;
+the application-level limiter is disabled there with
+`RMBL_APP_RATE_LIMIT_ENABLED=0` so proxied viewers are not collapsed into one
+client address.
 
 ## Refresh Behavior
 
@@ -185,8 +256,11 @@ synthetic and are not a substitute for measuring representative production files
 - `app.js`: polling, controls, query-string state, client-side Plotly chart rendering, and wind rose binning/rendering
 - `styles.css`: Data Hub-style module styling
 - `benchmark_public_workload.py`: repeatable local synthetic benchmark for the public telemetry ranges
-- `compose.yaml`: Docker Compose entrypoint
-- `Dockerfile`: container build
+- `compose.yaml`: two-service local Docker Compose stack
+- `compose.prod.yaml`: production port-80 and trusted-proxy override
+- `Dockerfile`: non-root Gunicorn application image
+- `gunicorn.conf.py`: Gunicorn binding, worker, timeout, and logging settings
+- `nginx/`: unprivileged reverse proxy image, allowlist, rate limits, security headers, and client-address configuration
 
 ## Notes
 

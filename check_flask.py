@@ -671,6 +671,18 @@ class RateLimitAndMethodTests(FlaskAppTestCase):
         self.assertEqual(len(fetcher.calls), 2)
         self.assertIn("telemetry:127.0.0.1", server.RATE_LIMIT_STORE)
 
+    def test_app_rate_limit_can_be_disabled_for_proxied_deployments(self) -> None:
+        csv_text = make_csv(STATION_001, [])
+        fetcher = StubFetcher({fixture_url(STATION_001, "2026-12-01"): (csv_text, FIXTURE_HEADERS)})
+        params = telemetry_params()
+        with patch.object(server, "fetch_live_csv_text", new=fetcher), patch.object(
+            server, "TELEMETRY_RATE_LIMIT", 1
+        ), patch.object(server, "APP_RATE_LIMIT_ENABLED", False):
+            responses = [self.client.get("/api/telemetry", query_string=params) for _ in range(3)]
+        self.assertEqual([response.status_code for response in responses], [200, 200, 200])
+        self.assertEqual(len(fetcher.calls), 3)
+        self.assertEqual(server.RATE_LIMIT_STORE, {})
+
     def test_windrose_rate_limit_enforcement_and_retry_after(self) -> None:
         csv_text = make_csv(
             STATION_001,

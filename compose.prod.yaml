@@ -1,0 +1,20 @@
+# Production EC2 origin override for the CloudFront VPC origin listener.
+#
+# Usage:
+#   cp nginx/realip.prod.conf.example nginx/realip.prod.conf
+#   # edit nginx/realip.prod.conf with the verified CloudFront origin-facing CIDRs
+#   docker compose -f compose.yaml -f compose.prod.yaml up -d --build
+#
+# The host listener is plain HTTP port 80 and must stay restricted to
+# CloudFront's service-managed security group. HTTPS is terminated by
+# CloudFront; Nginx intentionally has no TLS listener.
+#
+# Requires Docker Compose v2.24.0 or newer for the !override merge tag.
+services:
+  proxy:
+    ports: !override
+      - "80:8080"
+    environment:
+      RMBL_PROXY_MODE: production
+    volumes:
+      - ./nginx/realip.prod.conf:/etc/nginx/realip.conf:ro

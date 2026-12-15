@@ -15,9 +15,14 @@ The format is based on Keep a Changelog and the project uses Semantic Versioning
 - Added range-aware automatic refresh suspension, tab-visibility pause/resume behavior, and client-side `429`/`Retry-After` cooldown handling
 - Added a deterministic Node test harness (`check-polling.cjs`) covering timers, debounce, stale-response suppression, aborts, rate limits, visibility, and range suspension
 - Added wind rose calculation and rendering tests (`check-wind-rose.cjs`) covering sector boundaries, speed bins, normalization, orientation configuration, empty states, and single-request behavior
+- Added a two-service Docker Compose deployment with a non-root Gunicorn application image, an unprivileged Nginx reverse proxy, container healthchecks, read-only filesystems, dropped capabilities, resource limits, log rotation, security headers, gzip, and an explicit public route allowlist
+- Added shared Nginx per-viewer and aggregate rate/concurrency limits for `/api/telemetry`, JSON `429` responses with `Retry-After`, local and production client-address modes, and an operator-supplied production trusted-proxy configuration with startup validation
+- Added repository `.gitattributes` rules enforcing LF line endings for shell scripts, Dockerfiles, Nginx configuration, Python, and YAML files while keeping binary assets binary
 
 ### Changed
 
+- Replaced the single-service Compose file with local Compose publishing only `127.0.0.1:8080` through Nginx while keeping Gunicorn port `8000` internal; added `compose.prod.yaml` for a port-80 origin listener restricted to CloudFront
+- Switched the container entrypoint to two synchronous Gunicorn workers with a provisional 60-second timeout, graceful shutdown, stdout/stderr logging, and a configurable `RMBL_APP_RATE_LIMIT_ENABLED` switch that is disabled behind Nginx while preserving standalone protection
 - Removed automatic frontend `/api/windrose` PNG requests, wind rose URL/blob creation and revocation, image-specific loading state, and image-only CSS while retaining the Python endpoint for local comparison
 - Hardened public telemetry queries with strict pre-fetch validation, authoritative server-resolved preset windows, 30-local-calendar-day custom ranges, rolling 90-day preset handling, bounded concurrent S3 retrieval with deadlines, and sanitized responses
 - Replaced the Year-to-Date preset (`range=all`) with a rolling 90-day preset (`range=90d`) capped at 91 UTC daily objects; legacy dashboard share links map `range=all` to `90 Days`, while direct API `range=all` requests are rejected
@@ -36,7 +41,8 @@ The format is based on Keep a Changelog and the project uses Semantic Versioning
 
 ### Docs
 
-- Updated the README and project context to describe the Data Hub module positioning, query guardrails, wind rose behavior, and rate limiting
+- Updated the README and project context to describe the Data Hub module positioning, query guardrails, wind rose behavior, rate limiting, the two-service container topology, proxy allowlist, client-address modes, and production CloudFront override
+- Documented that the production `!override` Compose configuration requires Docker Compose v2.24.0 or newer
 
 ## [0.1.0] - 2026-04-20
 

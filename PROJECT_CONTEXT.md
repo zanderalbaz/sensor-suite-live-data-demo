@@ -45,11 +45,12 @@ The current implementation supports two named stations:
 ### Runtime Components
 
 - `server.py`
-  - Main application entrypoint
-  - Hosts static files via Python `http.server`
-  - Exposes `/api/telemetry`, `/api/windrose`, and `/api/health`
+  - Main Flask WSGI application
+  - Serves static assets plus `/api/telemetry`, `/api/windrose`, and `/api/health`
   - Polls S3-hosted telemetry files on demand
-  - Handles metric definitions, time-range expansion, server-side aggregation, legacy wind rose image generation for local comparison, and in-memory rate limiting
+  - Handles metric definitions, time-range expansion, server-side aggregation, legacy wind rose image generation for local comparison, and default-on in-memory rate limiting (`RMBL_APP_RATE_LIMIT_ENABLED`)
+- `gunicorn.conf.py`
+  - Gunicorn binding, two sync workers, provisional 60-second timeout, graceful shutdown, and stdout/stderr logging
 - `index.html`
   - Data Hub-style module markup and control layout
 - `app.js`
@@ -57,11 +58,15 @@ The current implementation supports two named stations:
 - `styles.css`
   - Data Hub-style module styling
 - `Dockerfile`
-  - Containerized runtime for consistent local or handoff deployment
+  - Non-root Gunicorn application image with healthcheck and read-only-friendly temporary directories
 - `compose.yaml`
-  - Single-service local startup path
+  - Two-service local stack: internal `app` (Gunicorn) plus the sole ingress `proxy` (Nginx) published on `127.0.0.1:8080`
+- `compose.prod.yaml`
+  - Production override publishing port `80` and mounting an operator-supplied verified CloudFront trusted-proxy configuration
+- `nginx/`
+  - Unprivileged Nginx image, public route allowlist, shared per-viewer and aggregate `/api/telemetry` rate/concurrency limits, security headers, gzip, and local/production client-address modes
 - `requirements.txt`
-  - Python dependencies for wind rose rendering
+  - Python dependencies for the Flask app, Gunicorn, and legacy wind rose rendering
 
 ### Data Flow Notes
 
@@ -96,11 +101,11 @@ The main operational change in this redesign is that range protection now happen
 
 ### Current Choices
 
-- Backend runtime: Python 3 with `ThreadingHTTPServer` from the standard library
+- Backend runtime: Python 3 with Flask, served by Gunicorn in containers (two sync workers, one thread, provisional 60-second timeout) behind an unprivileged Nginx reverse proxy
 - Frontend: static HTML, CSS, and plain JavaScript
 - Charting: Plotly loaded from a CDN in the browser
-- Wind rose rendering: client-side Plotly barpolar in the dashboard; the legacy server-side `matplotlib` plus `windrose` endpoint remains available for local comparison
-- Packaging and handoff: Docker and Docker Compose
+- Wind rose rendering: client-side Plotly barpolar in the dashboard; the legacy server-side `matplotlib` plus `windrose` endpoint remains available for local comparison but is blocked by the production proxy
+- Packaging and handoff: Docker and Docker Compose (single EC2-sized stack of app plus proxy)
 - Data source: S3-hosted UTC-partitioned telemetry CSV files
 
 ### Why These Choices Fit The Current Project
@@ -117,7 +122,8 @@ The main operational change in this redesign is that range protection now happen
 - CDN-delivered charting reduces setup but adds a third-party runtime dependency in the browser
 - On-request S3 fetching keeps storage simple but can increase latency and operational coupling
 - A buildless frontend is easy to maintain early on, but can become harder to scale as UI complexity grows
-- In-memory rate limiting is lightweight and useful for this phase, but not a durable multi-instance protection layer
+- In-memory rate limiting is lightweight and useful for standalone local use, but production enforcement is shared at the Nginx proxy; the proxy assumes a single origin instance rather than a multi-instance shared store
+- The proxy is intentionally HTTP-only in this phase; TLS termination belongs to the fronting CloudFront distribution, and port 80 must remain restricted to the CloudFront origin-facing security group
 
 ## Operational Constraints And Assumptions
 
@@ -132,7 +138,8 @@ The main operational change in this redesign is that range protection now happen
   - `RMBL_RATE_LIMIT_WINDOW_SECONDS`
   - `RMBL_TELEMETRY_RATE_LIMIT`
   - `RMBL_WINDROSE_RATE_LIMIT`
-- Local and container execution are first-class; broader deployment patterns are not yet formalized
+  - `RMBL_APP_RATE_LIMIT_ENABLED` (default enabled; Compose disables the app limiter because Nginx enforces shared limits)
+- Local and container execution are first-class; the container topology is a hardened two-service Gunicorn plus Nginx stack with local and CloudFront-origin Compose modes
 
 ## Future Directions
 

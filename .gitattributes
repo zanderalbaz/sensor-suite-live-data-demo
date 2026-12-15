@@ -1,0 +1,33 @@
+# Text files that execute or are parsed inside Linux containers must retain LF
+# even when checked out on Windows with core.autocrlf=true.
+
+# Shell scripts, including the Nginx entrypoint validation script.
+*.sh text eol=lf
+
+# Dockerfiles.
+Dockerfile text eol=lf
+**/Dockerfile text eol=lf
+*.dockerfile text eol=lf
+
+# Nginx configuration files and snippets.
+nginx/** text eol=lf
+
+# Python application, test, and benchmark sources.
+*.py text eol=lf
+
+# Compose and other YAML files.
+*.yaml text eol=lf
+*.yml text eol=lf
+
+# Binary assets must remain byte-for-byte unchanged.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.webp binary
+*.pdf binary
+*.woff binary
+*.woff2 binary
+*.ttf binary
+*.otf binary

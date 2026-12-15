@@ -1,7 +1,44 @@
-__pycache__/
-*.pyc
-*.pyo
-*.pyd
+# Version control and editor noise
 .git/
 .gitignore
 .DS_Store
+Thumbs.db
+
+# Python caches, virtual environments, and credentials
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+.env
+.env.*
+.aws/
+.pytest_cache/
+*.pem
+*.key
+credentials*
+secrets*
+
+# Documentation, tests, benchmarks, screenshots, and local artifacts
+*.md
+check_*.py
+check-*.cjs
+check_*_out.txt
+benchmark_*.py
+task4-screenshots/
+screenshots/
+*.log
+*_tmp.*
+_cmd_out.txt
+_pip_out.txt
+
+# Local images other than the required dashboard asset
+*.png
+!image.png
+*.jpg
+*.jpeg
+
+# Container and proxy build files are not part of the application image
+Dockerfile
+compose*.yaml
+nginx/
