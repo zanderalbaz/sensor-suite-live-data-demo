@@ -91,5 +91,25 @@ assert(indexHtml.includes('<option value="15m">15 Minutes</option>'));
 assert(indexHtml.includes('id="manual-refresh-button"'));
 assert(indexHtml.includes('id="next-refresh"'));
 assert(!indexHtml.includes('poll_interval_seconds'));
+assert.equal(normalizeWindDirection(-45),315);
+assert.equal(windDirectionSectorIndex(348.75),0);
+assert.equal(windDirectionSectorIndex(11.25),1);
+assert.equal(windDirectionLabel(315),'NW');
+assert.equal(windDirectionLabel(45),'NE');
+const windRoseFixture=buildWindRose([
+  {event_timestamp_utc:'2026-12-14T11:00:00Z',derived:{WindDirection:315,WindSpeed:2}},
+  {event_timestamp_utc:'2026-12-14T11:01:00Z',derived:{WindDirection:315,WindSpeed:4}},
+  {event_timestamp_utc:'2026-12-14T11:02:00Z',derived:{WindDirection:45,WindSpeed:5}},
+]);
+assert.equal(windRoseFixture.totalValidObservations,3);
+assert(Math.abs(windRoseFixture.percentages[14].reduce((a,b)=>a+b,0)-200/3)<1e-9);
+assert(Math.abs(windRoseFixture.percentages[2].reduce((a,b)=>a+b,0)-100/3)<1e-9);
+const windRoseTestLayout=windRoseLayout();
+assert.equal(windRoseTestLayout.polar.angularaxis.direction,'clockwise');
+assert.equal(windRoseTestLayout.polar.angularaxis.rotation,90);
+assert.equal(windRoseTestLayout.polar.barmode,'stack');
+assert(indexHtml.includes('id="weather-wind-rose-chart"'));
+assert(indexHtml.includes('id="weather-wind-rose-meta"'));
+assert(!indexHtml.includes('weather-wind-rose-image'));
 
 `);

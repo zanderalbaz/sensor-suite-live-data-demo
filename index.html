@@ -10,9 +10,9 @@
       href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Jost:wght@400;500;600;700&display=swap"
       rel="stylesheet"
     />
-    <link rel="stylesheet" href="styles.css?v=20261214b" />
+    <link rel="stylesheet" href="styles.css?v=20261214c" />
     <script src="https://cdn.plot.ly/plotly-2.35.2.min.js" defer></script>
-    <script src="app.js?v=20261214b" defer></script>
+    <script src="app.js?v=20261214c" defer></script>
   </head>
   <body>
     <header id="topbar">
@@ -273,9 +273,15 @@
               </div>
             </header>
             <div class="wind-rose-frame">
-              <img id="weather-wind-rose-image" class="wind-rose-image is-hidden" alt="Wind rose visualization" />
+              <div
+                id="weather-wind-rose-chart"
+                class="wind-rose-chart is-hidden"
+                role="img"
+                aria-label="Wind rose showing wind direction and wind speed distribution"
+              ></div>
               <div id="weather-wind-rose-empty" class="wind-rose-empty">Loading wind rose.</div>
             </div>
+            <p id="weather-wind-rose-meta" class="wind-rose-meta" aria-live="polite"></p>
           </article>
 
           <article id="weather-longwave-panel" class="panel chart-panel">

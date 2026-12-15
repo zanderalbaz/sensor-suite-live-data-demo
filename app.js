@@ -30,6 +30,7 @@ const WEATHER_CHART_ELEMENT_KEYS = [
   "weatherPressureChart",
   "weatherWindChart",
   "weatherWindDirectionChart",
+  "weatherWindRoseChart",
   "weatherLongwaveChart",
 ];
 
@@ -167,6 +168,20 @@ const UNIT_LABELS = {
 const COMPASS_TICK_VALS = [0, 45, 90, 135, 180, 225, 270, 315, 360];
 const COMPASS_TICK_TEXT = ["N", "NE", "E", "SE", "S", "SW", "W", "NW", "N"];
 const COMPASS_LABELS = ["N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE", "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW"];
+const WIND_ROSE_SECTOR_COUNT = 16;
+const WIND_ROSE_SECTOR_WIDTH_DEGREES = 360 / WIND_ROSE_SECTOR_COUNT;
+const WIND_ROSE_SECTOR_CENTERS = Array.from(
+  { length: WIND_ROSE_SECTOR_COUNT },
+  (_, index) => index * WIND_ROSE_SECTOR_WIDTH_DEGREES
+);
+const WIND_ROSE_SPEED_BINS = [
+  { key: "0-2", min: 0, max: 2, label: "0–2 mph", color: "#DCE5D8" },
+  { key: "2-5", min: 2, max: 5, label: "2–5 mph", color: "#A8BFA5" },
+  { key: "5-10", min: 5, max: 10, label: "5–10 mph", color: "#597D63" },
+  { key: "10-15", min: 10, max: 15, label: "10–15 mph", color: "#D5A44B" },
+  { key: "15-25", min: 15, max: 25, label: "15–25 mph", color: "#C26B3E" },
+  { key: "25+", min: 25, max: Infinity, label: "25+ mph", color: "#873F32" },
+];
 
 const state = {
   payload: null,
@@ -177,11 +192,8 @@ const state = {
   activeTelemetryRequest: null,
   telemetryRequestSequence: 0,
   filterLoadTimerId: null,
-  windRoseRequest: null,
-  windRoseRequestSequence: 0,
   rateLimitedUntil: 0,
   tabHidden: false,
-  windRoseUrl: null,
   activeTab: "weather",
   controls: {
     station: "rut241-station-001",
@@ -233,8 +245,9 @@ const elements = {
   weatherWindChart: document.getElementById("weather-wind-chart"),
   weatherWindDirectionChart: document.getElementById("weather-wind-direction-chart"),
   weatherLongwaveChart: document.getElementById("weather-longwave-chart"),
-  weatherWindRoseImage: document.getElementById("weather-wind-rose-image"),
+  weatherWindRoseChart: document.getElementById("weather-wind-rose-chart"),
   weatherWindRoseEmpty: document.getElementById("weather-wind-rose-empty"),
+  weatherWindRoseMeta: document.getElementById("weather-wind-rose-meta"),
   shortwaveChart: document.getElementById("shortwave-chart"),
   albedoChart: document.getElementById("albedo-chart"),
   netShortwaveChart: document.getElementById("net-shortwave-chart"),
@@ -688,13 +701,97 @@ function renderAssumptions(payload) {
   });
 }
 
-function windDirectionLabel(value) {
+function normalizeWindDirection(value) {
   if (!Number.isFinite(value)) {
-    return "--";
+    return null;
   }
-  const normalized = ((value % 360) + 360) % 360;
-  const bucket = Math.round(normalized / 22.5) % 16;
-  return COMPASS_LABELS[bucket];
+  return ((value % 360) + 360) % 360;
+}
+
+function windDirectionSectorIndex(value) {
+  const normalized = normalizeWindDirection(value);
+  if (normalized === null) {
+    return null;
+  }
+  return Math.round(normalized / WIND_ROSE_SECTOR_WIDTH_DEGREES) % WIND_ROSE_SECTOR_COUNT;
+}
+
+function windDirectionLabel(value) {
+  const sectorIndex = windDirectionSectorIndex(value);
+  return sectorIndex === null ? "--" : COMPASS_LABELS[sectorIndex];
+}
+
+function windSpeedBinIndex(speed) {
+  if (!Number.isFinite(speed) || speed < 0) {
+    return null;
+  }
+  const index = WIND_ROSE_SPEED_BINS.findIndex((bin) => speed >= bin.min && speed < bin.max);
+  return index === -1 ? null : index;
+}
+
+function validWindObservation(row) {
+  if (!row || !row.derived) {
+    return null;
+  }
+  const timestamp = row.event_timestamp_utc;
+  if (timestamp === null || timestamp === undefined || timestamp === "") {
+    return null;
+  }
+  const eventDate = new Date(timestamp);
+  if (Number.isNaN(eventDate.getTime())) {
+    return null;
+  }
+  const direction = row.derived.WindDirection;
+  const speed = row.derived.WindSpeed;
+  if (!Number.isFinite(direction) || !Number.isFinite(speed) || speed < 0) {
+    return null;
+  }
+  return {
+    timestamp,
+    direction: normalizeWindDirection(direction),
+    speed,
+  };
+}
+
+function buildWindRose(rows = []) {
+  // Counts are accumulated before percentages so no bin is normalized on its own
+  // and legend filtering cannot change the displayed population denominator.
+  const counts = Array.from(
+    { length: WIND_ROSE_SECTOR_COUNT },
+    () => Array(WIND_ROSE_SPEED_BINS.length).fill(0)
+  );
+  let totalValidObservations = 0;
+
+  if (Array.isArray(rows)) {
+    rows.forEach((row) => {
+      const observation = validWindObservation(row);
+      if (!observation) {
+        return;
+      }
+      const sectorIndex = windDirectionSectorIndex(observation.direction);
+      const speedBinIndex = windSpeedBinIndex(observation.speed);
+      if (sectorIndex === null || speedBinIndex === null) {
+        return;
+      }
+      counts[sectorIndex][speedBinIndex] += 1;
+      totalValidObservations += 1;
+    });
+  }
+
+  const percentages = counts.map((sectorCounts) =>
+    sectorCounts.map((count) =>
+      totalValidObservations > 0 ? (100 * count) / totalValidObservations : 0
+    )
+  );
+
+  return {
+    totalValidObservations,
+    sectorLabels: [...COMPASS_LABELS],
+    sectorCenters: [...WIND_ROSE_SECTOR_CENTERS],
+    speedBins: WIND_ROSE_SPEED_BINS.map((bin) => ({ ...bin })),
+    counts,
+    percentages,
+  };
 }
 
 function baseLayout(titleText, options = {}) {
@@ -754,19 +851,30 @@ function renderEmptyPlot(target, titleText, message) {
 function tracePoints(rows, key) {
   const points = [];
   rows.forEach((row) => {
+    if (key === "WindDirection") {
+      const observation = validWindObservation(row);
+      if (!observation) {
+        return;
+      }
+      points.push({
+        x: plotTimestamp(observation.timestamp),
+        y: observation.direction,
+        label: formatTimestamp(observation.timestamp),
+        rawValue: row.derived.WindDirection,
+      });
+      return;
+    }
     const value = row.derived?.[key];
     if (value === null || value === undefined) {
       return;
     }
-    if (key === "WindDirection" &&
-        (!Number.isFinite(value) || !Number.isFinite(row.derived.WindSpeed) || row.derived.WindSpeed < 0)) return;
     const eventDate = new Date(row.event_timestamp_utc);
     if (Number.isNaN(eventDate.getTime())) {
       return;
     }
     points.push({
       x: plotTimestamp(row.event_timestamp_utc),
-      y: key === "WindDirection" ? ((value % 360) + 360) % 360 : value,
+      y: value,
       label: formatTimestamp(row.event_timestamp_utc),
       rawValue: value,
     });
@@ -1054,7 +1162,9 @@ function resizeCharts(tab = state.activeTab) {
   }
   requestAnimationFrame(() => {
     activeChartElements(tab).forEach((chart) => {
-      window.Plotly.Plots.resize(chart);
+      if (!chart.classList?.contains("is-hidden")) {
+        window.Plotly.Plots.resize(chart);
+      }
     });
   });
 }
@@ -1155,16 +1265,6 @@ function apiUrl() {
   return `/api/telemetry?${params.toString()}`;
 }
 
-function windRoseUrl() {
-  const meta = state.payload.metadata;
-  const params = new URLSearchParams(state.telemetryQuery);
-  params.set("resolution", meta.applied_resolution);
-  params.set("start", meta.requested_start_timestamp_utc);
-  params.set("end", meta.requested_end_timestamp_utc);
-  params.set("_", Date.now().toString());
-  return `/api/windrose?${params.toString()}`;
-}
-
 function syncControlsFromInputs() {
   state.controls.station = elements.stationInput.value;
   state.controls.rangePreset = hasRangeControls ? elements.rangePresetInput.value || DEFAULT_RANGE_PRESET : DEFAULT_RANGE_PRESET;
@@ -1201,9 +1301,7 @@ function setActiveTab(tab, syncHistory = true, shouldScroll = false) {
   if (state.payload) {
     renderCharts(state.payload, tab);
     if (tab === "weather") {
-      renderWindRose();
-    } else {
-      abortWindRoseRequest();
+      renderWindRose(state.payload);
     }
   }
 
@@ -1558,7 +1656,7 @@ function handleVisibilityChange() {
 function scheduleFilterLoad() {
   clearPendingFilterLoad();
   abortActiveTelemetryRequest();
-  invalidateWindRoseSelection();
+  resetWindRoseForSelection();
   clearPollingTimers();
   state.nextRefreshAt = null;
   state.filterLoadTimerId = window.setTimeout(() => {
@@ -1568,112 +1666,182 @@ function scheduleFilterLoad() {
   renderNextPollIndicator();
 }
 
-function clearWindRoseObjectUrl() {
-  if (state.windRoseUrl) {
-    URL.revokeObjectURL(state.windRoseUrl);
-    state.windRoseUrl = null;
+function clearWindRoseChart(message) {
+  if (window.Plotly?.purge && elements.weatherWindRoseChart) {
+    try {
+      window.Plotly.purge(elements.weatherWindRoseChart);
+    } catch (error) {
+      // Ignore purge failures from a chart that was never initialized.
+    }
+  }
+  elements.weatherWindRoseChart?.classList.add("is-hidden");
+  if (elements.weatherWindRoseEmpty) {
+    elements.weatherWindRoseEmpty.classList.remove("is-hidden");
+    elements.weatherWindRoseEmpty.textContent = message;
+  }
+  if (elements.weatherWindRoseMeta) {
+    elements.weatherWindRoseMeta.textContent = "";
   }
 }
 
-function abortWindRoseRequest() {
-  const request = state.windRoseRequest;
-  if (!request) {
-    return;
+function resetWindRoseForSelection() {
+  clearWindRoseChart(state.activeTab === "weather" ? "Loading wind rose." : "");
+}
+
+function payloadMatchesCurrentTelemetrySelection(payload) {
+  const metadata = payload?.metadata || {};
+  if (!payload) {
+    return false;
   }
-  state.windRoseRequest = null;
-  try {
-    request.controller?.abort();
-  } catch (error) {
-    // Ignore abort failures from synthetic or already-completed requests.
+  if (metadata.station !== state.controls.station) {
+    return false;
   }
-}
-
-function invalidateWindRoseSelection() {
-  abortWindRoseRequest();
-  clearWindRoseObjectUrl();
-  elements.weatherWindRoseImage.classList.add("is-hidden");
-  elements.weatherWindRoseEmpty.textContent = state.activeTab === "weather" ? "Loading wind rose." : "";
-}
-
-function windRoseSelectionKey() {
-  const metadata = state.payload?.metadata || {};
-  return JSON.stringify({
-    station: state.controls.station,
-    payloadStation: metadata.station || "",
-    rangePreset: state.controls.rangePreset,
-    customStartUtc: state.controls.customStartUtc,
-    customEndUtc: state.controls.customEndUtc,
-    requestedStart: metadata.requested_start_timestamp_utc || "",
-    requestedEnd: metadata.requested_end_timestamp_utc || "",
-    appliedResolution: metadata.applied_resolution || "",
-  });
-}
-
-function isCurrentWindRoseRequest(request) {
-  return state.windRoseRequest === request;
-}
-
-async function renderWindRose() {
-  if (state.activeTab !== "weather" || !state.payload) {
-    return;
+  if (metadata.range_preset !== state.controls.rangePreset) {
+    return false;
   }
+  if (metadata.applied_resolution && metadata.applied_resolution !== state.controls.chartAverage) {
+    return false;
+  }
+  if (state.controls.rangePreset === "custom") {
+    const { start, end } = resolvedFetchBounds("custom");
+    const expectedStart = start ? utcDateToIsoString(start) : "";
+    const expectedEnd = end ? utcDateToIsoString(end) : "";
+    if ((metadata.requested_start_timestamp_utc || "") !== expectedStart) {
+      return false;
+    }
+    if ((metadata.requested_end_timestamp_utc || "") !== expectedEnd) {
+      return false;
+    }
+  }
+  return true;
+}
 
-  invalidateWindRoseSelection();
-  const selectionKey = windRoseSelectionKey();
-  const controller = typeof AbortController === "function" ? new AbortController() : null;
-  const request = {
-    id: ++state.windRoseRequestSequence,
-    controller,
-    selectionKey,
+function windRoseMetaText(rose, metadata = {}) {
+  const total = rose?.totalValidObservations || 0;
+  if (!total) {
+    return "";
+  }
+  const resolutionKey = metadata.applied_resolution || DEFAULT_RESOLUTION;
+  const resolutionLabel = RESOLUTION_LABELS[resolutionKey] || resolutionKey;
+  const sampleText = `${total} valid wind observation${total === 1 ? "" : "s"}`;
+  if (resolutionKey === "raw") {
+    return `${sampleText} · Raw resolution`;
+  }
+  return `${sampleText} · ${resolutionLabel} mean resolution · Distribution of interval-averaged observations; not instantaneous gusts or raw wind frequency.`;
+}
+
+function windRoseLayout() {
+  return {
+    margin: { t: 54, r: 26, b: 24, l: 26 },
+    paper_bgcolor: "rgba(0,0,0,0)",
+    plot_bgcolor: BRAND_PANEL_TINT,
+    showlegend: true,
+    font: { family: "Jost, sans-serif", color: BRAND_INK },
+    legend: {
+      orientation: "h",
+      x: 0.5,
+      xanchor: "center",
+      y: 1.12,
+      yanchor: "bottom",
+      bgcolor: "rgba(255,255,255,0)",
+      font: { size: 12, color: BRAND_INK },
+      tracegroupgap: 0,
+    },
+    polar: {
+      barmode: "stack",
+      bargap: 0.08,
+      bgcolor: BRAND_PANEL_TINT,
+      angularaxis: {
+        direction: "clockwise",
+        rotation: 90,
+        tickmode: "array",
+        tickvals: [...WIND_ROSE_SECTOR_CENTERS],
+        ticktext: [...COMPASS_LABELS],
+        gridcolor: BRAND_GRID,
+        linecolor: "rgba(36, 29, 23, 0.16)",
+        tickfont: { size: 11, color: BRAND_SOFT },
+      },
+      radialaxis: {
+        ticksuffix: "%",
+        rangemode: "tozero",
+        nticks: 4,
+        gridcolor: BRAND_GRID,
+        linecolor: "rgba(36, 29, 23, 0.16)",
+        tickfont: { size: 10, color: BRAND_SOFT },
+      },
+    },
   };
-  state.windRoseRequest = request;
+}
 
+function buildWindRoseTraces(rose) {
+  if (!rose || rose.totalValidObservations <= 0) {
+    return [];
+  }
+  return rose.speedBins.map((bin, speedBinIndex) => ({
+    type: "barpolar",
+    name: bin.label,
+    r: rose.sectorCenters.map((_, sectorIndex) => rose.percentages[sectorIndex][speedBinIndex]),
+    theta: [...rose.sectorCenters],
+    customdata: rose.sectorCenters.map((center, sectorIndex) => [
+      rose.sectorLabels[sectorIndex],
+      center,
+      bin.label,
+      rose.counts[sectorIndex][speedBinIndex],
+      rose.percentages[sectorIndex][speedBinIndex],
+      rose.totalValidObservations,
+    ]),
+    hovertemplate:
+      "<b>%{customdata[0]} · %{customdata[1]:.1f}°</b><br>" +
+      "Wind speed: %{customdata[2]}<br>" +
+      "Observations: %{customdata[3]}<br>" +
+      "Percent of all valid observations: %{customdata[4]:.2f}%<br>" +
+      "Total valid observations: %{customdata[5]}<extra></extra>",
+    marker: {
+      color: bin.color,
+      line: { color: "rgba(255, 253, 248, 0.75)", width: 0.5 },
+    },
+  }));
+}
+
+function renderWindRose(payload = state.payload) {
+  if (state.activeTab !== "weather" || !payload) {
+    return;
+  }
+  if (!elements.weatherWindRoseChart || !elements.weatherWindRoseEmpty) {
+    return;
+  }
+  if (!payloadMatchesCurrentTelemetrySelection(payload)) {
+    clearWindRoseChart("Loading wind rose.");
+    return;
+  }
+
+  const rose = buildWindRose(payload.rows || []);
+  const traces = buildWindRoseTraces(rose);
+  if (!traces.length) {
+    clearWindRoseChart("No valid wind observations for the current selection.");
+    return;
+  }
+  if (!window.Plotly?.react) {
+    clearWindRoseChart("Plotly failed to load, so the wind rose could not render.");
+    return;
+  }
+
+  elements.weatherWindRoseEmpty.classList.add("is-hidden");
+  elements.weatherWindRoseEmpty.textContent = "";
+  elements.weatherWindRoseChart.classList.remove("is-hidden");
   try {
-    const response = await fetch(windRoseUrl(), { cache: "no-store", signal: controller?.signal });
-    if (!isCurrentWindRoseRequest(request) || state.activeTab !== "weather" || selectionKey !== windRoseSelectionKey()) {
-      return;
-    }
-    if (response.status === 429) {
-      const retryAfterSeconds = parseRetryAfterSeconds(response.headers?.get?.("Retry-After"));
-      reportRateLimit(retryAfterSeconds);
-      elements.weatherWindRoseEmpty.textContent = "Wind rose rate limit reached. It will reload after the cooldown.";
-      return;
-    }
-    if (!response.ok) {
-      let errorMessage = "Wind rose request failed.";
-      try {
-        const payload = await response.json();
-        if (!isCurrentWindRoseRequest(request) || state.activeTab !== "weather") {
-          return;
-        }
-        errorMessage = payload.error || errorMessage;
-      } catch (error) {
-        if (!isCurrentWindRoseRequest(request) || isAbortError(error, controller?.signal) || state.activeTab !== "weather") {
-          return;
-        }
-        errorMessage = response.statusText || errorMessage;
-      }
-      throw new Error(errorMessage);
-    }
-
-    const blob = await response.blob();
-    if (!isCurrentWindRoseRequest(request) || state.activeTab !== "weather" || selectionKey !== windRoseSelectionKey()) {
-      return;
-    }
-    state.windRoseUrl = URL.createObjectURL(blob);
-    elements.weatherWindRoseImage.src = state.windRoseUrl;
-    elements.weatherWindRoseImage.classList.remove("is-hidden");
-    elements.weatherWindRoseEmpty.textContent = "";
+    window.Plotly.react(
+      elements.weatherWindRoseChart,
+      traces,
+      windRoseLayout(),
+      { responsive: true, displaylogo: false }
+    );
   } catch (error) {
-    if (!isCurrentWindRoseRequest(request) || isAbortError(error, controller?.signal) || state.activeTab !== "weather") {
-      return;
-    }
-    elements.weatherWindRoseImage.classList.add("is-hidden");
-    elements.weatherWindRoseEmpty.textContent = error.message || "Wind rose unavailable for the current selection.";
-  } finally {
-    if (isCurrentWindRoseRequest(request)) {
-      state.windRoseRequest = null;
-    }
+    clearWindRoseChart("Wind rose could not render for the current selection.");
+    return;
+  }
+  if (elements.weatherWindRoseMeta) {
+    elements.weatherWindRoseMeta.textContent = windRoseMetaText(rose, payload.metadata || {});
   }
 }
 
@@ -1693,6 +1861,7 @@ async function loadTelemetry({ preserveMessages = false, source = "manual", repl
     state.nextRefreshAt = null;
     setConnectionStatus("is-error", "Error");
     updateStatusBar([{ level: "is-error", text: customValidationError }]);
+    clearWindRoseChart("Wind rose unavailable while the selection is invalid.");
     renderNextPollIndicator();
     return false;
   }
@@ -1708,6 +1877,9 @@ async function loadTelemetry({ preserveMessages = false, source = "manual", repl
       level: "is-warning",
       text: `Rate limit cooldown is still active for ${remainingSeconds} more second${remainingSeconds === 1 ? "" : "s"}. Please wait before retrying.`,
     }]);
+    if (elements.weatherWindRoseChart?.classList.contains("is-hidden")) {
+      clearWindRoseChart("Wind rose unavailable while telemetry is rate limited.");
+    }
     scheduleNextPoll();
     renderNextPollIndicator();
     return false;
@@ -1731,6 +1903,9 @@ async function loadTelemetry({ preserveMessages = false, source = "manual", repl
     if (response.status === 429) {
       const retryAfterSeconds = parseRetryAfterSeconds(response.headers?.get?.("Retry-After"));
       reportRateLimit(retryAfterSeconds);
+      if (elements.weatherWindRoseChart?.classList.contains("is-hidden")) {
+        clearWindRoseChart("Wind rose unavailable while telemetry is rate limited.");
+      }
       return false;
     }
 
@@ -1751,7 +1926,6 @@ async function loadTelemetry({ preserveMessages = false, source = "manual", repl
     }
 
     updateStationOptions(payload);
-    state.telemetryQuery = url.split("?")[1];
     state.payload = payload;
     const metadata = payload.metadata || {};
     state.controls.chartAverage = metadata.applied_resolution || state.controls.chartAverage;
@@ -1766,7 +1940,7 @@ async function loadTelemetry({ preserveMessages = false, source = "manual", repl
     updateQueryString();
 
     if (state.activeTab === "weather") {
-      await renderWindRose();
+      renderWindRose(payload);
     }
     return true;
   } catch (error) {
@@ -1775,9 +1949,7 @@ async function loadTelemetry({ preserveMessages = false, source = "manual", repl
     }
     setConnectionStatus("is-error", "Error");
     updateStatusBar([{ level: "is-error", text: error.message || "Unknown error while loading telemetry." }]);
-    abortWindRoseRequest();
-    elements.weatherWindRoseImage.classList.add("is-hidden");
-    elements.weatherWindRoseEmpty.textContent = "Wind rose unavailable while telemetry is failing.";
+    clearWindRoseChart("Wind rose unavailable while telemetry is failing.");
     return false;
   } finally {
     if (isCurrentTelemetryRequest(request)) {
@@ -1864,6 +2036,9 @@ function initializeEvents() {
       if (state.payload) {
         updateMetadata(state.payload);
         renderCharts(state.payload, state.activeTab);
+        if (state.activeTab === "weather") {
+          renderWindRose(state.payload);
+        }
       }
       updateQueryString();
     });
@@ -1945,5 +2120,4 @@ function initialize() {
   loadTelemetry();
 }
 
-window.addEventListener("beforeunload", clearWindRoseObjectUrl);
 window.addEventListener("load", initialize);

@@ -207,6 +207,7 @@ function createEnvironment(options = {}) {
     fetchHandler: null,
     createdBlobs: [],
     revokedBlobs: [],
+    plotlyCalls: { react: [], purge: [], resize: [] },
     lastHistoryUrl: null,
     lastHistoryState: null,
     storage: new Map(),
@@ -346,7 +347,19 @@ function createEnvironment(options = {}) {
       }
       env.windowListeners.get(type).push(handler);
     },
-    Plotly: undefined,
+    Plotly: {
+      react(target, traces, layout, config) {
+        env.plotlyCalls.react.push({ target, traces, layout, config });
+      },
+      purge(target) {
+        env.plotlyCalls.purge.push(target);
+      },
+      Plots: {
+        resize(target) {
+          env.plotlyCalls.resize.push(target);
+        },
+      },
+    },
   };
   env.history = {
     replaceState(state, title, url) {
@@ -394,8 +407,8 @@ function windRoseCalls(env) {
 
 function defaultFetchHandler(env, options = {}) {
   return (call) => {
-    if (call.url.startsWith('/api/windrose')) {
-      return Promise.resolve(fakeResponse(200, { windrose: call.url }));
+    if (!call.url.startsWith('/api/telemetry')) {
+      throw new Error(`Unexpected request URL: ${call.url}`);
     }
     const params = parseQuery(call.url);
     const payload = makePayload({
@@ -417,6 +430,7 @@ function createApp(env) {
     'fetch',
     'URL',
     'requestAnimationFrame',
+    'Plotly',
     `${appSource}
 return {
   state,
@@ -437,7 +451,6 @@ return {
   selectedPollIntervalMs,
   automaticRefreshSuspensionReason,
   telemetrySelectionKey,
-  windRoseSelectionKey,
   apiUrl,
   updateQueryString,
   clearPollingTimers,
@@ -452,7 +465,8 @@ return {
     env.history,
     env.fetch,
     env.URL,
-    env.requestAnimationFrame
+    env.requestAnimationFrame,
+    env.window.Plotly
   );
   const { elements } = app;
   elements.stationInput.value = 'rut241-station-001';
@@ -483,26 +497,17 @@ async function startApp(options = {}, fetchHandler = null) {
   return { env, app };
 }
 
-function createControlledFetch(options = {}) {
+function createControlledFetch() {
   const telemetry = [];
-  const windrose = [];
   const handler = (call) => {
     if (call.url.startsWith('/api/telemetry')) {
       const entry = { call, ...deferred() };
       telemetry.push(entry);
       return entry.promise;
     }
-    if (call.url.startsWith('/api/windrose')) {
-      if (options.autoWindRose !== false) {
-        return Promise.resolve(fakeResponse(200, { windrose: call.url }));
-      }
-      const entry = { call, ...deferred() };
-      windrose.push(entry);
-      return entry.promise;
-    }
     throw new Error(`Unexpected request URL: ${call.url}`);
   };
-  return { telemetry, windrose, handler };
+  return { telemetry, handler };
 }
 
 const testCases = [];
@@ -526,7 +531,8 @@ testCase('defaults to 5 minute polling and schedules after completion', async ()
   assert.equal(app.elements.pollIntervalInput.value, '5m');
   assert.equal(app.elements.nextRefresh.textContent, '300s');
   assert.equal(telemetryCalls(env).length, 1);
-  assert.equal(windRoseCalls(env).length, 1);
+  assert.equal(windRoseCalls(env).length, 0);
+  assert.equal(env.createdBlobs.length, 0);
   assert.equal(app.state.nextRefreshAt, env.now + 300000);
   assert.equal(env.timers.size, 2);
 
@@ -641,7 +647,6 @@ testCase('manual refresh preserves selection, tab, timezone, and custom dates', 
   app.elements.rangeStartInput.value = '2026-12-01';
   app.elements.rangeEndInput.value = '2026-12-10';
   app.elements.chartAverageInput.value = '1h';
-  const windRoseCount = windRoseCalls(env).length;
 
   app.elements.manualRefreshButton.click();
   assert.equal(telemetryCalls(env).length, 2);
@@ -654,7 +659,8 @@ testCase('manual refresh preserves selection, tab, timezone, and custom dates', 
   assert.ok(query.get('end').startsWith('2026-12-10'));
   await env.flush();
   assert.equal(app.state.activeTab, 'full');
-  assert.equal(windRoseCalls(env).length, windRoseCount);
+  assert.equal(windRoseCalls(env).length, 0);
+  assert.equal(env.createdBlobs.length, 0);
   assert.equal(app.state.payload.metadata.station, 'rut241-station-002');
   assert.equal(app.state.controls.utcOffset, '+05:30');
   assert.equal(app.elements.nextRefresh.textContent, 'Suspended (Custom Range)');
@@ -1039,77 +1045,166 @@ testCase('long and custom ranges suspend automatic refresh while manual refresh 
   assert.equal(telemetryCalls(env).length, 7);
 });
 
-testCase('stale and aborted wind rose responses are ignored', async () => {
-  const controlled = createControlledFetch({ autoWindRose: false });
+testCase('wind rose renders from accepted telemetry with one request and no PNG lifecycle', async () => {
+  const controlled = createControlledFetch();
   const { env, app } = await startApp({}, controlled.handler);
-  controlled.telemetry[0].resolve(fakeResponse(200, makePayload()));
+  const windRows = [
+    { event_timestamp_utc: '2026-12-14T11:00:00Z', derived: { WindDirection: 315, WindSpeed: 2 } },
+    { event_timestamp_utc: '2026-12-14T11:01:00Z', derived: { WindDirection: 315, WindSpeed: 4 } },
+    { event_timestamp_utc: '2026-12-14T11:02:00Z', derived: { WindDirection: 45, WindSpeed: 5 } },
+  ];
+  controlled.telemetry[0].resolve(fakeResponse(200, makePayload({ rows: windRows })));
   await env.flush();
-  assert.equal(controlled.windrose.length, 1);
-  controlled.windrose[0].resolve(fakeResponse(200, 'initial windrose'));
+
+  assert.equal(controlled.telemetry.length, 1);
+  assert.equal(windRoseCalls(env).length, 0);
+  assert.equal(env.createdBlobs.length, 0);
+  assert.equal(env.revokedBlobs.length, 0);
+
+  const roseCall = [...env.plotlyCalls.react]
+    .reverse()
+    .find((call) => call.target === app.elements.weatherWindRoseChart);
+  assert.ok(roseCall);
+  assert.equal(roseCall.traces.length, 6);
+  assert.ok(roseCall.traces.every((trace) => trace.type === 'barpolar'));
+  assert.equal(roseCall.layout.polar.barmode, 'stack');
+  assert.equal(roseCall.layout.polar.angularaxis.direction, 'clockwise');
+  assert.equal(roseCall.layout.polar.angularaxis.rotation, 90);
+  assert.deepEqual(roseCall.traces[0].theta, [
+    0, 22.5, 45, 67.5, 90, 112.5, 135, 157.5, 180, 202.5, 225, 247.5, 270, 292.5, 315, 337.5,
+  ]);
+  const nwIndex = 14;
+  const neIndex = 2;
+  assert.ok(Math.abs(roseCall.traces[1].r[nwIndex] - 200 / 3) < 1e-9);
+  assert.ok(Math.abs(roseCall.traces[2].r[neIndex] - 100 / 3) < 1e-9);
+  assert.equal(app.elements.weatherWindRoseChart.classList.contains('is-hidden'), false);
+  assert.equal(app.elements.weatherWindRoseEmpty.classList.contains('is-hidden'), true);
+  assert.equal(app.elements.weatherWindRoseMeta.textContent, '3 valid wind observations · Raw resolution');
+  assert.equal(env.timers.size, 2);
+
+  app.elements.tabButtons[1].click();
+  assert.equal(app.state.activeTab, 'full');
+  app.elements.tabButtons[0].click();
+  assert.equal(app.state.activeTab, 'weather');
   await env.flush();
-  assert.equal(app.state.windRoseUrl, 'blob:fake-1');
-  assert.equal(app.elements.weatherWindRoseImage.src, 'blob:fake-1');
-  assert.equal(app.elements.weatherWindRoseImage.classList.contains('is-hidden'), false);
-  assert.equal(app.elements.weatherWindRoseEmpty.textContent, '');
-  assert.equal(app.state.nextRefreshAt, env.now + 300000);
+  assert.equal(controlled.telemetry.length, 1);
+  assert.equal(windRoseCalls(env).length, 0);
+  assert.ok(
+    env.plotlyCalls.react.filter((call) => call.target === app.elements.weatherWindRoseChart).length >= 2
+  );
 
   app.elements.stationInput.value = 'rut241-station-002';
   app.elements.stationInput.change();
+  assert.equal(app.elements.weatherWindRoseChart.classList.contains('is-hidden'), true);
+  assert.equal(app.elements.weatherWindRoseEmpty.textContent, 'Loading wind rose.');
   await env.advanceTime(250);
   assert.equal(controlled.telemetry.length, 2);
   controlled.telemetry[1].resolve(
-    fakeResponse(200, makePayload({ station: 'rut241-station-002' }))
+    fakeResponse(200, makePayload({ station: 'rut241-station-002', rows: [] }))
   );
   await env.flush();
-  assert.equal(controlled.windrose.length, 2);
-  assert.equal(controlled.telemetry[1].call.init.signal.aborted, false);
+  assert.equal(windRoseCalls(env).length, 0);
+  assert.equal(app.elements.weatherWindRoseChart.classList.contains('is-hidden'), true);
+  assert.equal(app.elements.weatherWindRoseEmpty.classList.contains('is-hidden'), false);
+  assert.equal(app.elements.weatherWindRoseEmpty.textContent, 'No valid wind observations for the current selection.');
+  assert.equal(app.elements.weatherWindRoseMeta.textContent, '');
+  assert.ok(env.plotlyCalls.purge.length >= 1);
+  assert.equal(env.createdBlobs.length, 0);
+});
 
-  app.elements.stationInput.value = 'rut241-station-001';
-  app.elements.stationInput.change();
-  assert.equal(controlled.telemetry[1].call.init.signal.aborted, true);
-  assert.equal(controlled.windrose[1].call.init.signal.aborted, true);
-  controlled.windrose[1].reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+testCase('wind rose updates across timezone, resolution, range, manual, automatic, and resize flows', async () => {
+  const controlled = createControlledFetch();
+  const { env, app } = await startApp({}, controlled.handler);
+  const windRows = [
+    { event_timestamp_utc: '2026-12-14T11:00:00Z', derived: { WindDirection: 315, WindSpeed: 2 } },
+    { event_timestamp_utc: '2026-12-14T11:01:00Z', derived: { WindDirection: 315, WindSpeed: 4 } },
+    { event_timestamp_utc: '2026-12-14T11:02:00Z', derived: { WindDirection: 45, WindSpeed: 5 } },
+  ];
+  const roseCalls = () =>
+    env.plotlyCalls.react.filter((call) => call.target === app.elements.weatherWindRoseChart);
+
+  controlled.telemetry[0].resolve(fakeResponse(200, makePayload({ rows: windRows })));
   await env.flush();
-  assert.equal(app.state.windRoseUrl, null);
-  assert.equal(app.elements.weatherWindRoseImage.classList.contains('is-hidden'), true);
-  assert.equal(app.elements.weatherWindRoseEmpty.textContent, 'Loading wind rose.');
+  assert.equal(roseCalls().length, 1);
+  assert.equal(controlled.telemetry.length, 1);
 
+  app.elements.utcOffsetInput.value = '+05:30';
+  app.elements.utcOffsetInput.change();
+  await env.flush();
+  assert.equal(roseCalls().length, 2);
+  assert.equal(controlled.telemetry.length, 1);
+  assert.equal(app.elements.weatherWindRoseMeta.textContent, '3 valid wind observations · Raw resolution');
+
+  app.elements.chartAverageInput.value = '5m';
+  app.elements.chartAverageInput.change();
+  await env.advanceTime(250);
+  assert.equal(controlled.telemetry.length, 2);
+  controlled.telemetry[1].resolve(
+    fakeResponse(200, makePayload({
+      requestedResolution: '5m',
+      appliedResolution: '5m',
+      minimumResolution: '5m',
+      rows: windRows,
+    }))
+  );
+  await env.flush();
+  assert.equal(roseCalls().length, 3);
+  assert.match(app.elements.weatherWindRoseMeta.textContent, /5 minute mean resolution/);
+  assert.match(app.elements.weatherWindRoseMeta.textContent, /interval-averaged observations/);
+
+  app.elements.rangePresetInput.value = '72h';
+  app.elements.rangePresetInput.change();
   await env.advanceTime(250);
   assert.equal(controlled.telemetry.length, 3);
-  controlled.telemetry[2].resolve(fakeResponse(200, makePayload()));
-  await env.flush();
-  assert.equal(controlled.windrose.length, 3);
-  const staleWindRoseSignal = controlled.windrose[2].call.init.signal;
-
-  app.elements.rangePresetInput.value = '7d';
-  app.elements.rangePresetInput.change();
-  assert.equal(controlled.telemetry[2].call.init.signal.aborted, true);
-  assert.equal(staleWindRoseSignal.aborted, true);
-  await env.advanceTime(250);
-  assert.equal(controlled.telemetry.length, 4);
-  controlled.telemetry[3].resolve(
-    fakeResponse(
-      200,
-      makePayload({ rangePreset: '7d', appliedResolution: '15m', minimumResolution: '15m' })
-    )
+  controlled.telemetry[2].resolve(
+    fakeResponse(200, makePayload({
+      rangePreset: '72h',
+      requestedResolution: '5m',
+      appliedResolution: '5m',
+      minimumResolution: '5m',
+      rows: windRows,
+    }))
   );
   await env.flush();
-  assert.equal(controlled.windrose.length, 4);
-  controlled.windrose[3].resolve(fakeResponse(200, 'fresh windrose'));
-  await env.flush();
-  assert.equal(app.state.windRoseUrl, 'blob:fake-2');
-  assert.equal(app.elements.weatherWindRoseImage.src, 'blob:fake-2');
-  assert.equal(app.elements.weatherWindRoseImage.classList.contains('is-hidden'), false);
-  assert.equal(app.elements.weatherWindRoseEmpty.textContent, '');
-  assert.deepEqual(env.revokedBlobs, ['blob:fake-1']);
-  assert.equal(env.createdBlobs.length, 2);
+  assert.equal(roseCalls().length, 4);
+  assert.match(app.elements.weatherWindRoseMeta.textContent, /5 minute mean resolution/);
 
-  controlled.windrose[2].resolve(fakeResponse(200, 'stale windrose'));
+  app.elements.manualRefreshButton.click();
+  assert.equal(controlled.telemetry.length, 4);
+  controlled.telemetry[3].resolve(
+    fakeResponse(200, makePayload({
+      rangePreset: '72h',
+      requestedResolution: '5m',
+      appliedResolution: '5m',
+      minimumResolution: '5m',
+      rows: windRows,
+    }))
+  );
   await env.flush();
-  assert.equal(app.state.windRoseUrl, 'blob:fake-2');
-  assert.equal(app.elements.weatherWindRoseImage.src, 'blob:fake-2');
-  assert.equal(env.createdBlobs.length, 2);
-  assert.equal(app.elements.weatherWindRoseEmpty.textContent, '');
+  assert.equal(roseCalls().length, 5);
+
+  app.elements.pollIntervalInput.value = '1m';
+  app.elements.pollIntervalInput.change();
+  await env.advanceTime(60000);
+  assert.equal(controlled.telemetry.length, 5);
+  controlled.telemetry[4].resolve(
+    fakeResponse(200, makePayload({
+      rangePreset: '72h',
+      requestedResolution: '5m',
+      appliedResolution: '5m',
+      minimumResolution: '5m',
+      rows: windRows,
+    }))
+  );
+  await env.flush();
+  assert.equal(roseCalls().length, 6);
+
+  const resizeHandlers = env.windowListeners.get('resize') || [];
+  assert.ok(resizeHandlers.length >= 1);
+  resizeHandlers.forEach((handler) => handler({}));
+  assert.ok(env.plotlyCalls.resize.includes(app.elements.weatherWindRoseChart));
+  assert.equal(windRoseCalls(env).length, 0);
+  assert.equal(env.createdBlobs.length, 0);
 });
 
 (async () => {

@@ -681,29 +681,42 @@ main.wrap {
 
 .wind-rose-frame {
   min-height: 340px;
-  display: grid;
-  place-items: center;
   border-radius: 16px;
   background: rgba(246, 242, 232, 0.8);
-  border: 1px dashed rgba(36, 29, 23, 0.15);
+  border: 1px solid rgba(36, 29, 23, 0.1);
+  overflow: hidden;
 }
 
-.wind-rose-image {
-  display: block;
+.wind-rose-chart {
   width: 100%;
-  max-height: 340px;
-  object-fit: contain;
+  height: 400px;
+  min-width: 0;
 }
 
-.wind-rose-image.is-hidden {
+.wind-rose-chart.is-hidden {
   display: none;
 }
 
 .wind-rose-empty {
+  min-height: 340px;
+  display: grid;
+  place-items: center;
   color: var(--muted);
   text-align: center;
   line-height: 1.5;
   padding: 1rem;
+}
+
+.wind-rose-empty.is-hidden {
+  display: none;
+}
+
+.wind-rose-meta {
+  min-height: 1.2em;
+  margin: 0.65rem 0 0;
+  color: var(--muted);
+  font-size: 0.86rem;
+  line-height: 1.45;
 }
 
 .notes-panel {
@@ -799,5 +812,9 @@ main.wrap {
 
   .custom-range-summary {
     text-align: left;
+  }
+
+  .wind-rose-chart {
+    height: 360px;
   }
 }

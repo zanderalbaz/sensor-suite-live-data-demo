@@ -40,7 +40,7 @@ The current implementation supports two named stations:
 2. The server reads station telemetry from UTC-dated CSV objects in S3.
 3. The server parses direct CSV fields, merges optional values from `debug_json`, and normalizes missing-value sentinels.
 4. The server enforces minimum chart resolutions for large date windows before serializing chart rows.
-5. The frontend fetches telemetry payloads, renders cards and charts, and requests a same-selection wind rose image from `/api/windrose`.
+5. The frontend fetches telemetry payloads, renders cards and charts, and builds the wind rose client-side with Plotly barpolar from the same accepted telemetry rows and valid-observation predicate as the wind direction scatter.
 
 ### Runtime Components
 
@@ -49,11 +49,11 @@ The current implementation supports two named stations:
   - Hosts static files via Python `http.server`
   - Exposes `/api/telemetry`, `/api/windrose`, and `/api/health`
   - Polls S3-hosted telemetry files on demand
-  - Handles metric definitions, time-range expansion, server-side aggregation, wind rose image generation, and in-memory rate limiting
+  - Handles metric definitions, time-range expansion, server-side aggregation, legacy wind rose image generation for local comparison, and in-memory rate limiting
 - `index.html`
   - Data Hub-style module markup and control layout
 - `app.js`
-  - Client-side state, polling, controls, range selection, query-string state, UTC offset handling, Plotly chart rendering, and wind rose fetching
+  - Client-side state, polling, controls, range selection, query-string state, UTC offset handling, Plotly chart rendering, and client-side wind rose binning/rendering
 - `styles.css`
   - Data Hub-style module styling
 - `Dockerfile`
@@ -99,7 +99,7 @@ The main operational change in this redesign is that range protection now happen
 - Backend runtime: Python 3 with `ThreadingHTTPServer` from the standard library
 - Frontend: static HTML, CSS, and plain JavaScript
 - Charting: Plotly loaded from a CDN in the browser
-- Wind rose generation: server-side `matplotlib` plus `windrose`
+- Wind rose rendering: client-side Plotly barpolar in the dashboard; the legacy server-side `matplotlib` plus `windrose` endpoint remains available for local comparison
 - Packaging and handoff: Docker and Docker Compose
 - Data source: S3-hosted UTC-partitioned telemetry CSV files
 

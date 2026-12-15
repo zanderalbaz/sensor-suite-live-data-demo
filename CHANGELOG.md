@@ -9,14 +9,16 @@ The format is based on Keep a Changelog and the project uses Semantic Versioning
 ### Added
 
 - Added a Data Hub-style module shell with RMBL topbar navigation and explicit Weather / Full Suite views
-- Added a weather-summary wind rose panel powered by the existing `/api/windrose` endpoint
+- Added a client-side Plotly wind rose panel derived from the same accepted telemetry rows as the direction scatter, with pure 16-sector binning, mph speed bands, and percentage normalization
 - Added in-memory rate limiting for `/api/telemetry` and `/api/windrose`, including `429` responses with `Retry-After`
 - Added a frontend refresh interval selector (`Off`, `1 Minute`, `5 Minutes` default, `15 Minutes`) with `localStorage` persistence, a manual `Refresh` button, and a next-poll countdown indicator
 - Added range-aware automatic refresh suspension, tab-visibility pause/resume behavior, and client-side `429`/`Retry-After` cooldown handling
 - Added a deterministic Node test harness (`check-polling.cjs`) covering timers, debounce, stale-response suppression, aborts, rate limits, visibility, and range suspension
+- Added wind rose calculation and rendering tests (`check-wind-rose.cjs`) covering sector boundaries, speed bins, normalization, orientation configuration, empty states, and single-request behavior
 
 ### Changed
 
+- Removed automatic frontend `/api/windrose` PNG requests, wind rose URL/blob creation and revocation, image-specific loading state, and image-only CSS while retaining the Python endpoint for local comparison
 - Hardened public telemetry queries with strict pre-fetch validation, authoritative server-resolved preset windows, 30-local-calendar-day custom ranges, rolling 90-day preset handling, bounded concurrent S3 retrieval with deadlines, and sanitized responses
 - Replaced the Year-to-Date preset (`range=all`) with a rolling 90-day preset (`range=90d`) capped at 91 UTC daily objects; legacy dashboard share links map `range=all` to `90 Days`, while direct API `range=all` requests are rejected
 - Added a local synthetic workload benchmark for the public telemetry ranges, including a 1-minute-density 90-day workload and host-memory safety monitoring

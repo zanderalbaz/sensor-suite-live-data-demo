@@ -24,7 +24,7 @@ https://github.com/zanderalbaz/sensor-suite-live-data-demo
   - `rut241-station-001` = `Research Meadow`
   - `rut241-station-002` = `billy barr`
 - Public-facing metric names such as `Shortwave Downwelling`, `Air Temperature`, and `Air Pressure`
-- Weather-view wind rose powered by the existing same-origin `/api/windrose` endpoint
+- Client-side Plotly wind rose built from the same accepted `/api/telemetry` rows and valid-observation predicate as the wind direction scatter, with 16 meteorological sectors, mph speed bands, and percentage normalization
 - Server-enforced chart-resolution guardrails for large windows
 - Strict API query validation with `America/Denver` (or explicit fixed-offset) timezone handling
 - Bounded concurrent S3 retrieval with per-object and per-request deadlines
@@ -122,7 +122,7 @@ Cards still reflect the latest raw values even when chart rows are aggregated.
 Two same-origin API endpoints are protected by lightweight in-memory rate limiting:
 
 - `/api/telemetry`: general live telemetry requests
-- `/api/windrose`: stricter expensive-query limit
+- `/api/windrose`: legacy server-rendered PNG endpoint retained for local comparison; the dashboard no longer calls it
 
 When the limit is exceeded the server returns `429` plus `Retry-After`.
 
@@ -134,8 +134,12 @@ When the limit is exceeded the server returns `429` plus `Retry-After`.
   current request finishes, so requests never overlap.
 - The manual `Refresh` button is disabled while a request is in flight and still works when automatic
   refresh is off or suspended.
-- Filter changes are debounced by 250 ms, and stale in-flight telemetry or wind-rose responses are
-  aborted or ignored so the latest selection wins.
+- Filter changes are debounced by 250 ms, and stale in-flight telemetry requests are aborted or ignored
+  so the latest selection wins. Every weather chart, including the wind rose, renders from the same
+  accepted telemetry response without an additional wind-rose request.
+- The wind rose uses meteorological wind-from directions, North at the top and clockwise bearings, with
+  six mph speed bands normalized to the total count of valid wind observations. Aggregated selections
+  are labeled as distributions of interval-averaged observations.
 - Automatic refresh is suspended for `30 Days`, `90 Days`, and `Custom Range` selections and pauses
   while the browser tab is hidden. Returning to the tab restores the remaining countdown or performs
   one catch-up refresh if the due time has passed.
@@ -178,7 +182,7 @@ synthetic and are not a substitute for measuring representative production files
 
 - `server.py`: Flask WSGI application serving static assets plus `/api/telemetry`, `/api/windrose`, and `/api/health`
 - `index.html`: module markup
-- `app.js`: polling, controls, query-string state, chart rendering, and wind rose fetching
+- `app.js`: polling, controls, query-string state, client-side Plotly chart rendering, and wind rose binning/rendering
 - `styles.css`: Data Hub-style module styling
 - `benchmark_public_workload.py`: repeatable local synthetic benchmark for the public telemetry ranges
 - `compose.yaml`: Docker Compose entrypoint
