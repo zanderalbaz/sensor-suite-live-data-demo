@@ -10,4 +10,3 @@ services:
       RMBL_PORT: 8000
       RMBL_ENVIRONMENT: prod
       RMBL_STATION: rut241-station-001
-      RMBL_POLL_INTERVAL_SECONDS: 30

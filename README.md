@@ -1,10 +1,15 @@
 # sensor-suite-live-data-demo
 
-RMBL Sensor Suite Weather is a lightweight live-data dashboard for RMBL station telemetry.
+RMBL Live Weather is a lightweight `data.rmbl.org`-style module for live RMBL station telemetry.
 
 It serves a browser UI plus a same-origin JSON API that polls each station's UTC-partitioned daily
 telemetry CSVs from S3, parses already-engineered measurements directly, and renders weather plus
-full-suite plots for Signal Peak and Gothic.
+full-suite views for Research Meadow and billy barr.
+
+Additional project documentation:
+
+- [PROJECT_CONTEXT.md](./PROJECT_CONTEXT.md) for goals, architecture, framework choices, and future direction
+- [CHANGELOG.md](./CHANGELOG.md) for versioned change history
 
 Live repo:
 
@@ -14,17 +19,18 @@ https://github.com/zanderalbaz/sensor-suite-live-data-demo
 
 ## Highlights
 
-- Live polling of UTC-dated S3 telemetry files for both stations
+- Data Hub-style module shell with RMBL topbar and weather/full-suite views
 - Friendly station mapping:
-  - `rut241-station-001` = `Signal Peak`
-  - `rut241-station-002` = `Gothic`
-- Weather and Full Suite tabs
-- Plots for shortwave, longwave, temperature, humidity, pressure, wind, inclinometer, and snow depth
+  - `rut241-station-001` = `Research Meadow`
+  - `rut241-station-002` = `billy barr`
+- Public-facing metric names such as `Shortwave Downwelling`, `Air Temperature`, and `Air Pressure`
+- Weather-view wind rose powered by the existing same-origin `/api/windrose` endpoint
+- Server-enforced chart-resolution guardrails for large windows
+- In-memory rate limiting for `/api/telemetry` and `/api/windrose`
 - Client-side UTC offset selector for local time viewing
 - Time-range presets plus custom start/end filtering
 - Historical windows pull the matching daily objects using the pattern
   `station-name=.../year=YYYY/month=MM/day=DD/telemetry_YYYY-MM-DD.csv`
-- The `Year to Date` preset fetches from January 1 of the current UTC year through now
 - Docker and Docker Compose support for easy client handoff
 
 ## Quick Start
@@ -41,23 +47,6 @@ docker compose up --build
 
 Open `http://127.0.0.1:8000`.
 
-### Docker Compose
-
-```bash
-docker compose up --build
-```
-
-Open `http://127.0.0.1:8000`.
-
-### Docker
-
-```bash
-docker build -t sensor-suite-live-data-demo .
-docker run --rm -p 8000:8000 sensor-suite-live-data-demo
-```
-
-Open `http://127.0.0.1:8000`.
-
 ### Local Python
 
 ```bash
@@ -65,18 +54,6 @@ python3 server.py
 ```
 
 Open `http://127.0.0.1:8000`.
-
-## GitHub Handoff
-
-Typical client flow:
-
-```bash
-git clone https://github.com/zanderalbaz/sensor-suite-live-data-demo.git
-cd sensor-suite-live-data-demo
-docker compose up --build
-```
-
-If they are on Windows, make sure Docker Desktop is open and fully running before starting.
 
 ## Configuration
 
@@ -87,24 +64,53 @@ The app supports these environment variables:
 - `RMBL_ENVIRONMENT`
 - `RMBL_STATION`
 - `RMBL_POLL_INTERVAL_SECONDS`
+- `RMBL_MAX_RANGE_FETCH_DAYS`
+- `RMBL_RATE_LIMIT_WINDOW_SECONDS`
+- `RMBL_TELEMETRY_RATE_LIMIT`
+- `RMBL_WINDROSE_RATE_LIMIT`
 
 Defaults are already set for local development and Docker use.
+
+## Query Guardrails
+
+The server now enforces minimum chart resolutions before rows are returned to the browser.
+
+- `6h` and `24h`: raw allowed
+- `72h`: minimum `5m`
+- `7d`: minimum `15m`
+- `30d`: minimum `1h`
+- `Year to Date`: minimum `3h`
+- `Custom Range`: inferred from the selected duration using the same thresholds
+
+If the user requests a finer resolution than allowed, the server automatically upgrades the request,
+returns the applied resolution in response metadata, and the UI disables finer options for that range.
+
+Cards still reflect the latest raw values even when chart rows are aggregated.
+
+## Rate Limiting
+
+Two same-origin API endpoints are protected by lightweight in-memory rate limiting:
+
+- `/api/telemetry`: general live telemetry requests
+- `/api/windrose`: stricter expensive-query limit
+
+When the limit is exceeded the server returns `429` plus `Retry-After`.
 
 ## Data Behavior
 
 - The server polls UTC-dated S3 telemetry objects on every request.
 - Wider ranges fetch the full set of daily files needed to cover the selected UTC window.
 - CSV values are treated as already-engineered measurements.
-- `debug_json` is merged into each row so optional fields like `SW2_*` stay available.
+- `debug_json` is still merged into each row when present, but the module only renders the active public metric set.
 - `-9999` sentinel values are treated as missing data.
-- There is no local CSV fallback; the dashboard only uses the live S3 feed.
+- There is no local CSV fallback; the module only uses the live S3 feed.
 
 ## Project Files
 
-- `server.py`: static file server plus `/api/telemetry` and `/api/health`
-- `index.html`: dashboard markup
-- `app.js`: polling, controls, chart rendering, timezone adjustment
-- `styles.css`: RMBL-themed UI styling
+- `server.py`: static file server plus `/api/telemetry`, `/api/windrose`, and `/api/health`
+- `index.html`: module markup
+- `app.js`: polling, controls, query-string state, chart rendering, and wind rose fetching
+- `styles.css`: Data Hub-style module styling
 - `compose.yaml`: Docker Compose entrypoint
 - `Dockerfile`: container build
 

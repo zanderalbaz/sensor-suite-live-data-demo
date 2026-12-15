@@ -3,38 +3,65 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>RMBL Sensor Suite Weather</title>
+    <title>RMBL Live Weather</title>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
-      href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Space+Grotesk:wght@400;500;700&display=swap"
+      href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Jost:wght@400;500;600;700&display=swap"
       rel="stylesheet"
     />
-    <link rel="stylesheet" href="styles.css?v=20260325a" />
+    <link rel="stylesheet" href="styles.css?v=20261214a" />
     <script src="https://cdn.plot.ly/plotly-2.35.2.min.js" defer></script>
-    <script src="app.js?v=20260323d" defer></script>
+    <script src="app.js?v=20261214a" defer></script>
   </head>
   <body>
-    <div class="page-shell">
-      <header class="hero">
-        <div class="hero-copy">
-          <div class="brand-stack">
-            <img
-              class="rmbl-logo"
-              src="image.png"
-              alt="RMBL science outside logo"
-              width="258"
-              height="135"
-              decoding="async"
-            />
+    <header id="topbar">
+      <a class="rmbl-mark" href="https://data.rmbl.org" target="_blank" rel="noopener">R M B L</a>
+      <span class="topbar-sep" aria-hidden="true"></span>
+      <a class="topbar-parent" href="https://data.rmbl.org" target="_blank" rel="noopener">Data Hub</a>
+      <span class="topbar-chev" aria-hidden="true">›</span>
+      <span class="topbar-current">Live Weather</span>
+      <span class="topbar-current-sub">Sensor Suite Module</span>
+      <nav>
+        <a href="#overview">Overview</a>
+        <a href="#weather-view" data-tab-nav="weather">Weather</a>
+        <a href="#full-view" data-tab-nav="full">Full Suite</a>
+      </nav>
+    </header>
 
-            <div class="brand-copy">
-              <h1>RMBL Sensor Suite Weather</h1>
-              <p class="hero-text">
-                Live weather telemetry for Signal Peak and Gothic. The dashboard polls the local API,
-                loads each station's UTC-partitioned daily telemetry CSVs from S3, and renders
-                already-engineered weather and sensor channels without a transform layer.
-              </p>
+    <header class="site-header">
+      <div class="wrap nav-row">
+        <a class="brand" href="#overview">
+          <img class="brand-logo" src="image.png" alt="RMBL science outside logo" />
+          <span class="brand-text">
+            <strong>RMBL Live Weather</strong>
+            <span>Live telemetry for Research Meadow and billy barr</span>
+          </span>
+        </a>
+        <nav class="nav-links" aria-label="Module navigation">
+          <a href="#weather-view" data-tab-nav="weather">Weather</a>
+          <a href="#full-view" data-tab-nav="full">Full Suite</a>
+        </nav>
+      </div>
+    </header>
+
+    <main class="wrap">
+      <section id="overview" class="hero">
+        <div class="hero-copy">
+          <p class="eyebrow">Live Station Module</p>
+          <h1>Live station weather and sensor-suite telemetry.</h1>
+          <p class="lede">
+            This module polls the RMBL telemetry API, reads UTC-partitioned daily station CSVs from S3,
+            and presents weather and instrumentation metrics with server-enforced range protections.
+          </p>
+          <div class="hero-meta">
+            <div class="hero-meta-card">
+              <span class="hero-meta-label">Range Protection</span>
+              <strong id="applied-resolution">--</strong>
+            </div>
+            <div class="hero-meta-card">
+              <span class="hero-meta-label">Selected Station</span>
+              <strong id="station-name">--</strong>
             </div>
           </div>
         </div>
@@ -45,7 +72,7 @@
             <strong id="connection-status" class="status-pill is-loading">Connecting</strong>
           </div>
           <div class="status-row">
-            <span>Rows</span>
+            <span>Returned Rows</span>
             <strong id="row-count">--</strong>
           </div>
           <div class="status-row">
@@ -61,29 +88,22 @@
             <strong id="next-refresh">--</strong>
           </div>
         </section>
-      </header>
+      </section>
 
       <section class="panel control-strip">
-        <form id="control-form" class="controls">
-          <label>
-            Environment
-            <input id="environment-input" name="environment" value="prod" />
-          </label>
+        <header class="panel-header">
+          <div>
+            <p class="panel-kicker">Controls</p>
+            <h2>Query and display settings</h2>
+          </div>
+        </header>
 
+        <form id="control-form" class="controls" action="#">
           <label>
             Station
             <select id="station-input" name="station">
-              <option value="rut241-station-001" selected>Signal Peak</option>
-              <option value="rut241-station-002">Gothic</option>
-            </select>
-          </label>
-
-          <label>
-            Poll Rate
-            <select id="poll-interval-input" name="pollInterval">
-              <option value="60000">1 min</option>
-              <option value="300000" selected>5 min</option>
-              <option value="900000">15 min</option>
+              <option value="rut241-station-001" selected>Research Meadow</option>
+              <option value="rut241-station-002">billy barr</option>
             </select>
           </label>
 
@@ -101,49 +121,54 @@
           </label>
 
           <label>
-            Chart Average
+            Chart Resolution
             <select id="chart-average-input" name="chartAverage">
-              <option value="raw" selected>Raw</option>
-              <option value="5m">5 Min Mean</option>
-              <option value="15m">15 Min Mean</option>
-              <option value="30m">30 Min Mean</option>
+              <option value="raw">Raw</option>
+              <option value="5m">5 Minute Mean</option>
+              <option value="15m">15 Minute Mean</option>
+              <option value="30m">30 Minute Mean</option>
               <option value="1h">1 Hour Mean</option>
               <option value="3h">3 Hour Mean</option>
               <option value="6h">6 Hour Mean</option>
+              <option value="24h">24 Hour Mean</option>
             </select>
           </label>
 
           <label>
-            Start
-            <input id="range-start-input" name="rangeStart" type="datetime-local" />
-          </label>
-
-          <label>
-            End
-            <input id="range-end-input" name="rangeEnd" type="datetime-local" />
-          </label>
-
-          <label>
-            Time Adjuster
+            Time Zone
             <select id="utc-offset-input" name="utcOffset"></select>
           </label>
 
+          <div id="custom-range-shell" class="custom-range-shell is-hidden">
+            <details id="custom-range-disclosure" class="custom-range-disclosure">
+              <summary>
+                <span class="custom-range-label">Custom Date Range</span>
+                <span id="custom-range-summary" class="custom-range-summary">Choose start and end dates</span>
+              </summary>
+              <div class="custom-range-fields">
+                <label>
+                  Start Date
+                  <input id="range-start-input" name="rangeStart" type="date" />
+                </label>
+                <label>
+                  End Date
+                  <input id="range-end-input" name="rangeEnd" type="date" />
+                </label>
+              </div>
+            </details>
+          </div>
+
           <div class="control-actions">
             <button type="submit" class="action-button is-primary">Apply</button>
-            <button type="button" id="refresh-button" class="action-button">Refresh Now</button>
-            <button type="button" id="pause-button" class="action-button">Pause Polling</button>
           </div>
         </form>
 
         <div class="control-note">
-          The server fetches UTC-dated telemetry files like
-          <span class="mono">telemetry_YYYY-MM-DD.csv</span> on every poll. Use the range presets for
-          quick daily or weekly views, or switch to
-          <span class="mono">Custom Range</span> for exact start and end timestamps. Chart averaging is
-          display-only, so the plots can use coarser time-window means while the cards still reflect
-          the raw latest values. All displayed timestamps follow the selected UTC offset, which defaults
-          to <span class="mono">UTC-06:00</span>.
+          The page updates in place every 5 minutes and on filter changes. The server fetches daily UTC objects like
+          <span class="mono">telemetry_YYYY-MM-DD.csv</span> and enforces minimum chart resolutions for longer windows
+          before rows are sent to the browser.
         </div>
+        <div id="resolution-guidance" class="resolution-guidance"></div>
       </section>
 
       <section id="status-bar" class="status-bar"></section>
@@ -154,54 +179,98 @@
       </section>
 
       <section id="weather-view" class="view-panel is-active">
+        <section class="panel jump-panel">
+          <div class="jump-panel-copy">
+            <p class="panel-kicker">Quick Navigation</p>
+            <h2>Jump to Graph</h2>
+            <p>Use this to move directly to a chart instead of scrolling the full weather stack.</p>
+          </div>
+          <label>
+            Choose a weather graph
+            <select id="weather-jump-input">
+              <option value="">Select a weather graph</option>
+              <option value="weather-shortwave-panel">Shortwave Downwelling and Upwelling</option>
+              <option value="weather-atmosphere-panel">Air Temperature and Relative Humidity</option>
+              <option value="weather-pressure-panel">Air Pressure</option>
+              <option value="weather-wind-speed-panel">Wind Speed</option>
+              <option value="weather-wind-direction-panel">Wind Direction</option>
+              <option value="weather-wind-rose-panel">Wind Rose</option>
+              <option value="weather-longwave-panel">Longwave Downwelling and Upwelling</option>
+            </select>
+          </label>
+        </section>
+
         <section id="weather-metric-cards" class="metric-grid"></section>
 
         <section class="chart-grid">
-          <article class="panel chart-panel chart-panel-wide">
+          <article id="weather-shortwave-panel" class="panel chart-panel">
             <header class="panel-header">
               <div>
-                <p class="panel-kicker">Weather</p>
-                <h2>Shortwave Snapshot</h2>
+                <p class="panel-kicker">Shortwave</p>
+                <h2>Shortwave Downwelling and Upwelling</h2>
               </div>
             </header>
             <div id="weather-shortwave-chart" class="chart"></div>
           </article>
 
-          <article class="panel chart-panel">
+          <article id="weather-atmosphere-panel" class="panel chart-panel">
             <header class="panel-header">
               <div>
-                <p class="panel-kicker">Weather</p>
-                <h2>Temperature and Humidity</h2>
+                <p class="panel-kicker">Atmosphere</p>
+                <h2>Air Temperature and Relative Humidity</h2>
               </div>
             </header>
             <div id="weather-atmosphere-chart" class="chart"></div>
           </article>
 
-          <article class="panel chart-panel">
+          <article id="weather-pressure-panel" class="panel chart-panel">
             <header class="panel-header">
               <div>
-                <p class="panel-kicker">Weather</p>
-                <h2>Pressure Trend</h2>
+                <p class="panel-kicker">Pressure</p>
+                <h2>Air Pressure</h2>
               </div>
             </header>
             <div id="weather-pressure-chart" class="chart"></div>
           </article>
 
-          <article class="panel chart-panel chart-panel-wide">
+          <article id="weather-wind-speed-panel" class="panel chart-panel">
             <header class="panel-header">
               <div>
-                <p class="panel-kicker">Weather</p>
-                <h2>Wind Speed and Direction</h2>
+                <p class="panel-kicker">Wind</p>
+                <h2>Wind Speed</h2>
               </div>
             </header>
             <div id="weather-wind-chart" class="chart"></div>
           </article>
 
-          <article class="panel chart-panel chart-panel-wide">
+          <article id="weather-wind-direction-panel" class="panel chart-panel">
             <header class="panel-header">
               <div>
-                <p class="panel-kicker">Weather</p>
-                <h2>Longwave</h2>
+                <p class="panel-kicker">Wind</p>
+                <h2>Wind Direction</h2>
+              </div>
+            </header>
+            <div id="weather-wind-direction-chart" class="chart"></div>
+          </article>
+
+          <article id="weather-wind-rose-panel" class="panel chart-panel">
+            <header class="panel-header">
+              <div>
+                <p class="panel-kicker">Wind</p>
+                <h2>Wind Rose</h2>
+              </div>
+            </header>
+            <div class="wind-rose-frame">
+              <img id="weather-wind-rose-image" class="wind-rose-image is-hidden" alt="Wind rose visualization" />
+              <div id="weather-wind-rose-empty" class="wind-rose-empty">Loading wind rose.</div>
+            </div>
+          </article>
+
+          <article id="weather-longwave-panel" class="panel chart-panel">
+            <header class="panel-header">
+              <div>
+                <p class="panel-kicker">Longwave</p>
+                <h2>Longwave Downwelling and Upwelling</h2>
               </div>
             </header>
             <div id="weather-longwave-chart" class="chart"></div>
@@ -210,77 +279,153 @@
       </section>
 
       <section id="full-view" class="view-panel">
+        <section class="panel jump-panel">
+          <div class="jump-panel-copy">
+            <p class="panel-kicker">Quick Navigation</p>
+            <h2>Jump to Graph</h2>
+            <p>Use this to move directly to a chart instead of scrolling the full monitoring stack.</p>
+          </div>
+          <label>
+            Choose a full suite graph
+            <select id="full-jump-input">
+              <option value="">Select a full-suite graph</option>
+              <option value="full-shortwave-panel">Shortwave Downwelling and Upwelling</option>
+              <option value="full-albedo-panel">Albedo</option>
+              <option value="full-net-shortwave-panel">Net Shortwave Radiation</option>
+              <option value="full-atmosphere-panel">Air Temperature and Relative Humidity</option>
+              <option value="full-pressure-panel">Air Pressure</option>
+              <option value="full-tilt-panel">Tilt</option>
+              <option value="full-snow-panel">Snow Depth</option>
+              <option value="full-wind-speed-panel">Wind Speed</option>
+              <option value="full-wind-direction-panel">Wind Direction</option>
+              <option value="full-longwave-panel">Longwave Downwelling and Upwelling</option>
+              <option value="full-net-longwave-panel">Net Longwave Radiation</option>
+              <option value="full-net-radiation-panel">Total Net Radiation</option>
+            </select>
+          </label>
+        </section>
+
         <section id="full-metric-cards" class="metric-grid"></section>
 
         <section class="chart-grid">
-          <article class="panel chart-panel chart-panel-wide">
+          <article id="full-shortwave-panel" class="panel chart-panel">
             <header class="panel-header">
               <div>
-                <p class="panel-kicker">Radiation</p>
-                <h2>Shortwave Pack Output</h2>
+                <p class="panel-kicker">Shortwave</p>
+                <h2>Shortwave Downwelling and Upwelling</h2>
               </div>
             </header>
             <div id="shortwave-chart" class="chart"></div>
           </article>
 
-          <article class="panel chart-panel">
+          <article id="full-albedo-panel" class="panel chart-panel">
+            <header class="panel-header">
+              <div>
+                <p class="panel-kicker">Radiation</p>
+                <h2>Albedo</h2>
+              </div>
+            </header>
+            <div id="albedo-chart" class="chart"></div>
+          </article>
+
+          <article id="full-net-shortwave-panel" class="panel chart-panel">
+            <header class="panel-header">
+              <div>
+                <p class="panel-kicker">Radiation</p>
+                <h2>Net Shortwave Radiation</h2>
+              </div>
+            </header>
+            <div id="net-shortwave-chart" class="chart"></div>
+          </article>
+
+          <article id="full-atmosphere-panel" class="panel chart-panel">
             <header class="panel-header">
               <div>
                 <p class="panel-kicker">Atmosphere</p>
-                <h2>Temperature and Humidity</h2>
+                <h2>Air Temperature and Relative Humidity</h2>
               </div>
             </header>
             <div id="atmosphere-chart" class="chart"></div>
           </article>
 
-          <article class="panel chart-panel">
+          <article id="full-pressure-panel" class="panel chart-panel">
             <header class="panel-header">
               <div>
                 <p class="panel-kicker">Pressure</p>
-                <h2>Pressure Trend</h2>
+                <h2>Air Pressure</h2>
               </div>
             </header>
             <div id="pressure-chart" class="chart"></div>
           </article>
 
-          <article class="panel chart-panel">
+          <article id="full-tilt-panel" class="panel chart-panel">
             <header class="panel-header">
               <div>
                 <p class="panel-kicker">Tilt</p>
-                <h2>Inclinometer</h2>
+                <h2>Tilt</h2>
               </div>
             </header>
             <div id="tilt-chart" class="chart"></div>
           </article>
 
-          <article class="panel chart-panel">
+          <article id="full-snow-panel" class="panel chart-panel">
             <header class="panel-header">
               <div>
                 <p class="panel-kicker">Snow</p>
-                <h2>Snow Depth Delta</h2>
+                <h2>Snow Depth</h2>
               </div>
             </header>
             <div id="snow-chart" class="chart"></div>
           </article>
 
-          <article class="panel chart-panel">
+          <article id="full-wind-speed-panel" class="panel chart-panel">
             <header class="panel-header">
               <div>
                 <p class="panel-kicker">Wind</p>
-                <h2>Wind Direction and Speed</h2>
+                <h2>Wind Speed</h2>
               </div>
             </header>
             <div id="wind-chart" class="chart"></div>
           </article>
 
-          <article class="panel chart-panel">
+          <article id="full-wind-direction-panel" class="panel chart-panel">
+            <header class="panel-header">
+              <div>
+                <p class="panel-kicker">Wind</p>
+                <h2>Wind Direction</h2>
+              </div>
+            </header>
+            <div id="wind-direction-chart" class="chart"></div>
+          </article>
+
+          <article id="full-longwave-panel" class="panel chart-panel">
             <header class="panel-header">
               <div>
                 <p class="panel-kicker">Longwave</p>
-                <h2>Longwave Channels</h2>
+                <h2>Longwave Downwelling and Upwelling</h2>
               </div>
             </header>
             <div id="longwave-chart" class="chart"></div>
+          </article>
+
+          <article id="full-net-longwave-panel" class="panel chart-panel">
+            <header class="panel-header">
+              <div>
+                <p class="panel-kicker">Radiation</p>
+                <h2>Net Longwave Radiation</h2>
+              </div>
+            </header>
+            <div id="net-longwave-chart" class="chart"></div>
+          </article>
+
+          <article id="full-net-radiation-panel" class="panel chart-panel">
+            <header class="panel-header">
+              <div>
+                <p class="panel-kicker">Radiation</p>
+                <h2>Total Net Radiation</h2>
+              </div>
+            </header>
+            <div id="net-radiation-chart" class="chart"></div>
           </article>
         </section>
 
@@ -288,7 +433,7 @@
           <header class="panel-header">
             <div>
               <p class="panel-kicker">Notes</p>
-              <h2>Profile Assumptions</h2>
+              <h2>Profile assumptions</h2>
             </div>
           </header>
           <ul id="assumption-list" class="assumption-list"></ul>
@@ -297,14 +442,14 @@
 
       <footer class="footer">
         <div>
-          <span class="footer-label">Source Feeds</span>
+          <span class="footer-label">Source Files</span>
           <code id="source-files" class="footer-value">--</code>
         </div>
         <div>
-          <span class="footer-label">Selected Station</span>
-          <code id="station-name" class="footer-value">--</code>
+          <span class="footer-label">Module State</span>
+          <code id="module-state" class="footer-value">--</code>
         </div>
       </footer>
-    </div>
+    </main>
   </body>
 </html>

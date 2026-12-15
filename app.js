@@ -10,8 +10,10 @@ const WEATHER_CARD_KEYS = [
 const FULL_CARD_KEYS = [
   "SW_Downwelling",
   "SW_Upwelling",
-  "SW2_Downwelling",
-  "SW2_Upwelling",
+  "Albedo",
+  "NetShortwaveRadiation",
+  "NetLongwaveRadiation",
+  "NetRadiation",
   "Temperature",
   "Humidity",
   "Pressure",
@@ -22,47 +24,54 @@ const FULL_CARD_KEYS = [
   "WindSpeed",
 ];
 
+const WEATHER_CHART_ELEMENT_KEYS = [
+  "weatherShortwaveChart",
+  "weatherAtmosphereChart",
+  "weatherPressureChart",
+  "weatherWindChart",
+  "weatherWindDirectionChart",
+  "weatherLongwaveChart",
+];
+
+const FULL_CHART_ELEMENT_KEYS = [
+  "shortwaveChart",
+  "albedoChart",
+  "netShortwaveChart",
+  "atmosphereChart",
+  "pressureChart",
+  "tiltChart",
+  "snowChart",
+  "windChart",
+  "windDirectionChart",
+  "longwaveChart",
+  "netLongwaveChart",
+  "netRadiationChart",
+];
+
 const VALID_TABS = new Set(["weather", "full"]);
-
-const CARD_ACCENTS = {
-  SW_Downwelling: "#ff4f17",
-  SW_Upwelling: "#ff7c3a",
-  SW2_Downwelling: "#cc4718",
-  SW2_Upwelling: "#f0a37f",
-  Temperature: "#ff4f17",
-  Humidity: "#9c856f",
-  Pressure: "#26211d",
-  SnowDepth: "#c0a48b",
-  InclineX: "#925f43",
-  InclineY: "#ba7a53",
-  WindDirection: "#4a4038",
-  WindSpeed: "#75675a",
-};
-
-const TRACE_COLORS = {
-  SW_Downwelling: "#ff4f17",
-  SW_Upwelling: "#ff7c3a",
-  SW2_Downwelling: "#cc4718",
-  SW2_Upwelling: "#f0a37f",
-  LW_Downwelling: "#26211d",
-  LW_Upwelling: "#6d6257",
-  Temperature: "#ff4f17",
-  Humidity: "#9c856f",
-  Pressure: "#26211d",
-  SnowDepth: "#c0a48b",
-  InclineX: "#925f43",
-  InclineY: "#ba7a53",
-  WindDirection: "#4a4038",
-  WindSpeed: "#75675a",
-};
-
 const BRAND_INK = "#241d17";
 const BRAND_SOFT = "#65594f";
 const BRAND_GRID = "rgba(36, 29, 23, 0.09)";
 const BRAND_PANEL_TINT = "rgba(255, 249, 243, 0.45)";
-const DEFAULT_UTC_OFFSET = "-06:00";
+const DEFAULT_UTC_OFFSET = "America/Denver";
+const denverClock = new Intl.DateTimeFormat("en-US", {
+  timeZone: DEFAULT_UTC_OFFSET, timeZoneName: "longOffset",
+});
+const offsetCache = new Map();
+
+function offsetAt(date, zone) {
+  if (zone !== DEFAULT_UTC_OFFSET) return zone;
+  // Denver's modern DST transitions occur on UTC hour boundaries.
+  const hour = Math.floor(date.getTime() / 3600000);
+  if (!offsetCache.has(hour)) {
+    const part = denverClock.formatToParts(date).find(p => p.type === "timeZoneName");
+    offsetCache.set(hour, part.value.slice(3));
+  }
+  return offsetCache.get(hour);
+}
 const DEFAULT_RANGE_PRESET = "24h";
-const DEFAULT_CHART_AVERAGE = "raw";
+const DEFAULT_RESOLUTION = "raw";
+const DEFAULT_POLL_INTERVAL_MS = 5 * 60 * 1000;
 const MONTH_LABELS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 const RANGE_PRESET_DURATIONS_MS = {
   "6h": 6 * 60 * 60 * 1000,
@@ -71,16 +80,8 @@ const RANGE_PRESET_DURATIONS_MS = {
   "7d": 7 * 24 * 60 * 60 * 1000,
   "30d": 30 * 24 * 60 * 60 * 1000,
 };
-const CHART_AVERAGE_WINDOWS_MS = {
-  raw: 0,
-  "5m": 5 * 60 * 1000,
-  "15m": 15 * 60 * 1000,
-  "30m": 30 * 60 * 1000,
-  "1h": 60 * 60 * 1000,
-  "3h": 3 * 60 * 60 * 1000,
-  "6h": 6 * 60 * 60 * 1000,
-};
-const CHART_AVERAGE_LABELS = {
+const RESOLUTION_ORDER = ["raw", "5m", "15m", "30m", "1h", "3h", "6h", "24h"];
+const RESOLUTION_LABELS = {
   raw: "Raw",
   "5m": "5 minute",
   "15m": "15 minute",
@@ -88,36 +89,76 @@ const CHART_AVERAGE_LABELS = {
   "1h": "1 hour",
   "3h": "3 hour",
   "6h": "6 hour",
+  "24h": "24 hour",
 };
-const ANGLE_METRIC_KEYS = new Set(["WindDirection"]);
-const TRACE_GAP_FACTOR = 8;
-const MIN_TRACE_GAP_MS = 15 * 60 * 1000;
-const MAX_TRACE_GAP_MS = 6 * 60 * 60 * 1000;
-
+const RANGE_MINIMUM_RESOLUTION = {
+  "6h": "raw",
+  "24h": "raw",
+  "72h": "5m",
+  "7d": "15m",
+  "30d": "1h",
+  all: "3h",
+};
+const CARD_ACCENTS = {
+  SW_Downwelling: "#f05028",
+  SW_Upwelling: "#ff7c3a",
+  Albedo: "#c86b33",
+  NetShortwaveRadiation: "#b5544d",
+  NetLongwaveRadiation: "#6d6257",
+  NetRadiation: "#925f43",
+  Temperature: "#f05028",
+  Humidity: "#9c856f",
+  Pressure: "#26211d",
+  SnowDepth: "#c0a48b",
+  InclineX: "#925f43",
+  InclineY: "#ba7a53",
+  WindDirection: "#4a4038",
+  WindSpeed: "#75675a",
+};
+const TRACE_COLORS = {
+  SW_Downwelling: "#f05028",
+  SW_Upwelling: "#ff7c3a",
+  Albedo: "#c86b33",
+  NetShortwaveRadiation: "#b5544d",
+  LW_Downwelling: "#26211d",
+  LW_Upwelling: "#6d6257",
+  NetLongwaveRadiation: "#8d6e63",
+  NetRadiation: "#925f43",
+  Temperature: "#f05028",
+  Humidity: "#9c856f",
+  Pressure: "#26211d",
+  SnowDepth: "#c0a48b",
+  InclineX: "#925f43",
+  InclineY: "#ba7a53",
+  WindDirection: "#4a4038",
+  WindSpeed: "#75675a",
+};
 const UNIT_LABELS = {
   "W/m2": "W/m²",
-  "%RH": "%RH",
+  "%RH": "%",
+  "%": "%",
   C: "°C",
   kPa: "kPa",
   mm: "mm",
   degrees: "°",
-  "m/s": "m/s",
+  "mph": "mph",
 };
+const COMPASS_TICK_VALS = [0, 45, 90, 135, 180, 225, 270, 315, 360];
+const COMPASS_TICK_TEXT = ["N", "NE", "E", "SE", "S", "SW", "W", "NW", "N"];
+const COMPASS_LABELS = ["N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE", "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW"];
 
 const state = {
   payload: null,
-  pollIntervalMs: 5 * 60 * 1000,
   timerId: null,
   countdownId: null,
   nextRefreshAt: null,
-  paused: false,
   requestInFlight: false,
+  windRoseUrl: null,
   activeTab: "weather",
   controls: {
-    environment: "prod",
     station: "rut241-station-001",
     rangePreset: DEFAULT_RANGE_PRESET,
-    chartAverage: DEFAULT_CHART_AVERAGE,
+    chartAverage: DEFAULT_RESOLUTION,
     customStartUtc: "",
     customEndUtc: "",
     utcOffset: DEFAULT_UTC_OFFSET,
@@ -126,23 +167,26 @@ const state = {
 
 const elements = {
   form: document.getElementById("control-form"),
-  environmentInput: document.getElementById("environment-input"),
   stationInput: document.getElementById("station-input"),
-  pollIntervalInput: document.getElementById("poll-interval-input"),
   rangePresetInput: document.getElementById("range-preset-input"),
   chartAverageInput: document.getElementById("chart-average-input"),
   rangeStartInput: document.getElementById("range-start-input"),
   rangeEndInput: document.getElementById("range-end-input"),
+  customRangeShell: document.getElementById("custom-range-shell"),
+  customRangeDisclosure: document.getElementById("custom-range-disclosure"),
+  customRangeSummary: document.getElementById("custom-range-summary"),
   utcOffsetInput: document.getElementById("utc-offset-input"),
-  refreshButton: document.getElementById("refresh-button"),
-  pauseButton: document.getElementById("pause-button"),
   tabButtons: [...document.querySelectorAll("[data-tab-target]")],
+  tabNavLinks: [...document.querySelectorAll("[data-tab-nav]")],
+  weatherJumpInput: document.getElementById("weather-jump-input"),
+  fullJumpInput: document.getElementById("full-jump-input"),
   weatherView: document.getElementById("weather-view"),
   fullView: document.getElementById("full-view"),
   weatherMetricCards: document.getElementById("weather-metric-cards"),
   fullMetricCards: document.getElementById("full-metric-cards"),
   assumptionList: document.getElementById("assumption-list"),
   statusBar: document.getElementById("status-bar"),
+  resolutionGuidance: document.getElementById("resolution-guidance"),
   connectionStatus: document.getElementById("connection-status"),
   rowCount: document.getElementById("row-count"),
   latestEvent: document.getElementById("latest-event"),
@@ -150,18 +194,28 @@ const elements = {
   nextRefresh: document.getElementById("next-refresh"),
   sourceFiles: document.getElementById("source-files"),
   stationName: document.getElementById("station-name"),
+  moduleState: document.getElementById("module-state"),
+  appliedResolution: document.getElementById("applied-resolution"),
   weatherShortwaveChart: document.getElementById("weather-shortwave-chart"),
   weatherAtmosphereChart: document.getElementById("weather-atmosphere-chart"),
   weatherPressureChart: document.getElementById("weather-pressure-chart"),
   weatherWindChart: document.getElementById("weather-wind-chart"),
+  weatherWindDirectionChart: document.getElementById("weather-wind-direction-chart"),
   weatherLongwaveChart: document.getElementById("weather-longwave-chart"),
+  weatherWindRoseImage: document.getElementById("weather-wind-rose-image"),
+  weatherWindRoseEmpty: document.getElementById("weather-wind-rose-empty"),
   shortwaveChart: document.getElementById("shortwave-chart"),
+  albedoChart: document.getElementById("albedo-chart"),
+  netShortwaveChart: document.getElementById("net-shortwave-chart"),
   atmosphereChart: document.getElementById("atmosphere-chart"),
   pressureChart: document.getElementById("pressure-chart"),
   tiltChart: document.getElementById("tilt-chart"),
   snowChart: document.getElementById("snow-chart"),
   windChart: document.getElementById("wind-chart"),
+  windDirectionChart: document.getElementById("wind-direction-chart"),
   longwaveChart: document.getElementById("longwave-chart"),
+  netLongwaveChart: document.getElementById("net-longwave-chart"),
+  netRadiationChart: document.getElementById("net-radiation-chart"),
 };
 
 const hasRangeControls = Boolean(elements.rangePresetInput && elements.rangeStartInput && elements.rangeEndInput);
@@ -175,36 +229,18 @@ function unitLabel(unit) {
   return UNIT_LABELS[unit] || unit || "";
 }
 
-function chartAverageWindowMs(value = state.controls.chartAverage) {
-  return CHART_AVERAGE_WINDOWS_MS[value] ?? 0;
-}
-
-function chartAverageLabel(value = state.controls.chartAverage) {
-  return CHART_AVERAGE_LABELS[value] || CHART_AVERAGE_LABELS.raw;
-}
-
 function formatValue(metric, value) {
   if (value === null || value === undefined) {
     return "--";
   }
-
   if (metric?.unit === "degrees") {
     return `${value.toFixed(1)}°`;
   }
   if (metric?.unit === "C") {
     return `${value.toFixed(2)}°C`;
   }
-  if (metric?.unit === "%RH") {
+  if (metric?.unit === "%RH" || metric?.unit === "%") {
     return `${value.toFixed(1)}%`;
-  }
-  if (metric?.unit === "m/s") {
-    return `${value.toFixed(2)}`;
-  }
-  if (metric?.unit === "W/m2") {
-    return `${value.toFixed(2)}`;
-  }
-  if (metric?.unit === "kPa") {
-    return `${value.toFixed(2)}`;
   }
   if (metric?.unit === "mm") {
     return `${value.toFixed(0)}`;
@@ -212,328 +248,31 @@ function formatValue(metric, value) {
   return value.toFixed(2);
 }
 
-function formatTimestamp(value) {
-  if (!value) {
+function formatCardValue(metric, value) {
+  if (value === null || value === undefined) {
     return "--";
   }
-
-  const date = offsetDate(value, state.controls.utcOffset);
-  if (!date) {
-    return value;
+  if (metric?.unit === "degrees") {
+    return value.toFixed(1);
   }
-
-  const month = MONTH_LABELS[date.getUTCMonth()];
-  const day = String(date.getUTCDate()).padStart(2, "0");
-  const year = date.getUTCFullYear();
-  const hour = String(date.getUTCHours()).padStart(2, "0");
-  const minute = String(date.getUTCMinutes()).padStart(2, "0");
-  const second = String(date.getUTCSeconds()).padStart(2, "0");
-  return `${month} ${day}, ${year}, ${hour}:${minute}:${second} ${utcOffsetLabel(state.controls.utcOffset)}`;
-}
-
-function utcDateToIsoString(date) {
-  return date ? date.toISOString().replace(".000Z", "Z") : "";
-}
-
-function formatDateTimeLocalInputValue(value) {
-  const date = offsetDate(value, state.controls.utcOffset);
-  if (!date) {
-    return "";
+  if (metric?.unit === "C") {
+    return value.toFixed(2);
   }
-
-  const year = date.getUTCFullYear();
-  const month = String(date.getUTCMonth() + 1).padStart(2, "0");
-  const day = String(date.getUTCDate()).padStart(2, "0");
-  const hour = String(date.getUTCHours()).padStart(2, "0");
-  const minute = String(date.getUTCMinutes()).padStart(2, "0");
-  return `${year}-${month}-${day}T${hour}:${minute}`;
-}
-
-function localDateTimeInputToUtc(value) {
-  if (!value) {
-    return "";
+  if (metric?.unit === "%RH" || metric?.unit === "%") {
+    return value.toFixed(1);
   }
-
-  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})$/.exec(value);
-  if (!match) {
-    return "";
+  if (metric?.unit === "mm") {
+    return value.toFixed(0);
   }
-
-  const [, year, month, day, hour, minute] = match;
-  const baseUtcMs = Date.UTC(
-    Number.parseInt(year, 10),
-    Number.parseInt(month, 10) - 1,
-    Number.parseInt(day, 10),
-    Number.parseInt(hour, 10),
-    Number.parseInt(minute, 10)
-  );
-  const adjustedUtcMs = baseUtcMs - utcOffsetToMinutes(state.controls.utcOffset) * 60_000;
-  return utcDateToIsoString(new Date(adjustedUtcMs));
-}
-
-function startOfUtcYear(date = new Date()) {
-  return new Date(Date.UTC(date.getUTCFullYear(), 0, 1, 0, 0, 0));
-}
-
-function resolvedFetchBounds(preset = state.controls.rangePreset) {
-  const now = new Date();
-
-  if (preset === "all") {
-    return { start: startOfUtcYear(now), end: now };
-  }
-
-  if (preset === "custom") {
-    let start = state.controls.customStartUtc ? new Date(state.controls.customStartUtc) : null;
-    let end = state.controls.customEndUtc ? new Date(state.controls.customEndUtc) : null;
-
-    if (start && Number.isNaN(start.getTime())) {
-      start = null;
-    }
-    if (end && Number.isNaN(end.getTime())) {
-      end = null;
-    }
-
-    if (start && end && end < start) {
-      [start, end] = [end, start];
-    }
-    if (!start && end) {
-      start = new Date(Date.UTC(end.getUTCFullYear(), end.getUTCMonth(), end.getUTCDate(), 0, 0, 0));
-    }
-    if (start && !end) {
-      end = now;
-    }
-
-    return { start, end };
-  }
-
-  const durationMs = RANGE_PRESET_DURATIONS_MS[preset];
-  if (!durationMs) {
-    return { start: null, end: now };
-  }
-
-  return {
-    start: new Date(now.getTime() - durationMs),
-    end: now,
-  };
-}
-
-function rangeBoundsForPreset(rows = [], preset = state.controls.rangePreset) {
-  if (preset === "all") {
-    return { start: null, end: null };
-  }
-
-  return resolvedFetchBounds(preset);
-}
-
-function getVisibleRows(rows = []) {
-  const { start, end } = rangeBoundsForPreset(rows);
-  if (!start && !end) {
-    return rows;
-  }
-
-  return rows.filter((row) => {
-    const rowDate = new Date(row.event_timestamp_utc);
-    if (Number.isNaN(rowDate.getTime())) {
-      return false;
-    }
-    if (start && rowDate < start) {
-      return false;
-    }
-    if (end && rowDate > end) {
-      return false;
-    }
-    return true;
-  });
-}
-
-function createMetricAccumulator(metricKey) {
-  if (ANGLE_METRIC_KEYS.has(metricKey)) {
-    return { count: 0, sumSin: 0, sumCos: 0 };
-  }
-  return { count: 0, sum: 0 };
-}
-
-function addMetricAccumulatorSample(metricKey, accumulator, value) {
-  if (ANGLE_METRIC_KEYS.has(metricKey)) {
-    const radians = (value * Math.PI) / 180;
-    accumulator.sumSin += Math.sin(radians);
-    accumulator.sumCos += Math.cos(radians);
-    accumulator.count += 1;
-    return;
-  }
-
-  accumulator.sum += value;
-  accumulator.count += 1;
-}
-
-function finalizeMetricAccumulator(metricKey, accumulator) {
-  if (!accumulator?.count) {
-    return null;
-  }
-
-  if (ANGLE_METRIC_KEYS.has(metricKey)) {
-    if (Math.abs(accumulator.sumSin) < 1e-9 && Math.abs(accumulator.sumCos) < 1e-9) {
-      return null;
-    }
-
-    let degrees = (Math.atan2(accumulator.sumSin, accumulator.sumCos) * 180) / Math.PI;
-    if (degrees < 0) {
-      degrees += 360;
-    }
-    return degrees;
-  }
-
-  return accumulator.sum / accumulator.count;
-}
-
-function getChartRows(payload) {
-  const visibleRows = getVisibleRows(payload.rows || []);
-  const windowMs = chartAverageWindowMs();
-  if (!windowMs) {
-    return visibleRows;
-  }
-
-  const buckets = new Map();
-  visibleRows.forEach((row) => {
-    const eventDate = new Date(row.event_timestamp_utc);
-    if (Number.isNaN(eventDate.getTime())) {
-      return;
-    }
-
-    const bucketStartMs = Math.floor(eventDate.getTime() / windowMs) * windowMs;
-    let bucket = buckets.get(bucketStartMs);
-    if (!bucket) {
-      bucket = {
-        bucketStartMs,
-        event_timestamp_utc: row.event_timestamp_utc,
-        ingest_timestamp_utc: row.ingest_timestamp_utc,
-        rtc_timestamp_utc: row.rtc_timestamp_utc,
-        environment: row.environment,
-        thing_name: row.thing_name,
-        station_label: row.station_label,
-        source_file: `aggregated:${state.controls.chartAverage}`,
-        derived: {},
-        raw: {},
-        sources: {},
-        metricAccumulators: {},
-      };
-      buckets.set(bucketStartMs, bucket);
-    }
-
-    if (row.event_timestamp_utc > bucket.event_timestamp_utc) {
-      bucket.event_timestamp_utc = row.event_timestamp_utc;
-      bucket.rtc_timestamp_utc = row.rtc_timestamp_utc;
-    }
-    if (row.ingest_timestamp_utc && (!bucket.ingest_timestamp_utc || row.ingest_timestamp_utc > bucket.ingest_timestamp_utc)) {
-      bucket.ingest_timestamp_utc = row.ingest_timestamp_utc;
-    }
-
-    Object.entries(row.derived || {}).forEach(([metricKey, value]) => {
-      if (value === null || value === undefined) {
-        return;
-      }
-
-      if (!bucket.metricAccumulators[metricKey]) {
-        bucket.metricAccumulators[metricKey] = createMetricAccumulator(metricKey);
-      }
-      addMetricAccumulatorSample(metricKey, bucket.metricAccumulators[metricKey], value);
-    });
-  });
-
-  return [...buckets.values()]
-    .sort((left, right) => left.bucketStartMs - right.bucketStartMs)
-    .map((bucket) => {
-      Object.entries(bucket.metricAccumulators).forEach(([metricKey, accumulator]) => {
-        bucket.derived[metricKey] = finalizeMetricAccumulator(metricKey, accumulator);
-      });
-
-      delete bucket.metricAccumulators;
-      delete bucket.bucketStartMs;
-      return bucket;
-    });
-}
-
-function buildStatusMessages(payload, chartRows = getChartRows(payload)) {
-  const messages = [];
-  const rawVisibleRows = getVisibleRows(payload.rows || []);
-
-  if (chartAverageWindowMs() && chartRows.length && rawVisibleRows.length) {
-    messages.push({
-      text: `Charts are showing ${chartAverageLabel()} mean buckets (${chartRows.length} plotted points from ${rawVisibleRows.length} raw rows). Cards still use the raw latest values.`,
-    });
-  }
-
-  return [
-    ...messages,
-    ...(payload.metadata?.warnings || []).map((text) => ({
-      level: "is-warning",
-      text,
-    })),
-  ];
-}
-
-function setConnectionStatus(mode, label) {
-  elements.connectionStatus.textContent = label;
-  elements.connectionStatus.className = `status-pill ${mode}`;
-}
-
-function updateStatusBar(messages = []) {
-  elements.statusBar.innerHTML = "";
-  messages.forEach((message) => {
-    const node = document.createElement("div");
-    node.className = `status-message ${message.level || ""}`.trim();
-    node.textContent = message.text;
-    elements.statusBar.appendChild(node);
-  });
-}
-
-function renderCards(payload, target, keys) {
-  const metricsByKey = metricMap(payload.metrics);
-  const latest = payload.latest || {};
-
-  target.innerHTML = "";
-  keys.forEach((key) => {
-    const metric = metricsByKey[key];
-    if (!metric) {
-      return;
-    }
-
-    const card = document.createElement("article");
-    card.className = "panel metric-card";
-    card.style.setProperty("--metric-accent", CARD_ACCENTS[key] || "#3a86ff");
-
-    const label = document.createElement("h3");
-    label.textContent = metric.label;
-
-    const value = document.createElement("div");
-    value.className = "metric-value";
-    value.textContent = formatValue(metric, latest[key]);
-
-    const meta = document.createElement("div");
-    meta.className = "metric-meta";
-    meta.innerHTML = `<span>${unitLabel(metric.unit)}</span><span>${metric.category}</span>`;
-
-    card.append(label, value, meta);
-    target.appendChild(card);
-  });
-}
-
-function renderAssumptions(payload) {
-  const items = payload.profile?.assumptions || [];
-  elements.assumptionList.innerHTML = "";
-  items.forEach((item) => {
-    const node = document.createElement("li");
-    node.textContent = item;
-    elements.assumptionList.appendChild(node);
-  });
+  return value.toFixed(2);
 }
 
 function utcOffsetLabel(offset) {
-  return `UTC${offset}`;
+  return offset === DEFAULT_UTC_OFFSET ? offset : `UTC${offset}`;
 }
 
 function utcOffsetOptions() {
-  const options = [];
+  const options = [DEFAULT_UTC_OFFSET];
   for (let minutes = -12 * 60; minutes <= 14 * 60; minutes += 15) {
     options.push(minutesToUtcOffset(minutes));
   }
@@ -551,9 +290,8 @@ function minutesToUtcOffset(totalMinutes) {
 function utcOffsetToMinutes(offset) {
   const match = /^([+-])(\d{2}):(\d{2})$/.exec(offset || "");
   if (!match) {
-    return utcOffsetToMinutes(DEFAULT_UTC_OFFSET);
+    throw new Error("Invalid UTC offset");
   }
-
   const [, sign, hours, minutes] = match;
   const totalMinutes = Number.parseInt(hours, 10) * 60 + Number.parseInt(minutes, 10);
   return sign === "-" ? -totalMinutes : totalMinutes;
@@ -563,17 +301,129 @@ function offsetDate(value, utcOffset) {
   if (!value) {
     return null;
   }
-
   const baseDate = new Date(value);
   if (Number.isNaN(baseDate.getTime())) {
     return null;
   }
-  return new Date(baseDate.getTime() + utcOffsetToMinutes(utcOffset) * 60_000);
+  return new Date(baseDate.getTime() + utcOffsetToMinutes(offsetAt(baseDate, utcOffset)) * 60_000);
 }
 
 function plotTimestamp(value) {
   const date = offsetDate(value, state.controls.utcOffset);
   return date ? date.toISOString() : value;
+}
+
+function formatTimestamp(value) {
+  if (!value) {
+    return "--";
+  }
+  const date = offsetDate(value, state.controls.utcOffset);
+  if (!date) {
+    return value;
+  }
+  const month = MONTH_LABELS[date.getUTCMonth()];
+  const day = String(date.getUTCDate()).padStart(2, "0");
+  const year = date.getUTCFullYear();
+  const hour = String(date.getUTCHours()).padStart(2, "0");
+  const minute = String(date.getUTCMinutes()).padStart(2, "0");
+  const second = String(date.getUTCSeconds()).padStart(2, "0");
+  return `${month} ${day}, ${year}, ${hour}:${minute}:${second} ${utcOffsetLabel(offsetAt(new Date(value), state.controls.utcOffset))}`;
+}
+
+function utcDateToIsoString(date) {
+  return date ? date.toISOString().replace(".000Z", "Z") : "";
+}
+
+function localBoundary(value, nextDay = false) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return "";
+  const midnight = Date.parse(value + "T00:00:00Z") + (nextDay ? 86400000 : 0);
+  if (!Number.isFinite(midnight)) return "";
+  let epoch = midnight;
+  for (let i = 0; i < 2; i++) {
+    const offset = offsetAt(new Date(epoch), state.controls.utcOffset);
+    epoch = midnight - utcOffsetToMinutes(offset) * 60000;
+  }
+  return utcDateToIsoString(new Date(epoch - (nextDay ? 1000 : 0)));
+}
+
+function localDateInputToUtcStart(value) { return localBoundary(value); }
+function localDateInputToUtcEnd(value) { return localBoundary(value, true); }
+
+function formatDateInputValueFromUtc(value) {
+  return offsetDate(value, state.controls.utcOffset)?.toISOString().slice(0, 10) || "";
+}
+
+function startOfLocalYear(date) {
+  return new Date(localBoundary(formatDateInputValueFromUtc(date).slice(0, 4) + "-01-01"));
+}
+
+function resolvedFetchBounds(preset = state.controls.rangePreset) {
+  const now = new Date();
+
+  if (preset === "all") {
+    return { start: startOfLocalYear(now), end: now };
+  }
+
+  if (preset === "custom") {
+    let start = state.controls.customStartUtc ? new Date(state.controls.customStartUtc) : null;
+    let end = state.controls.customEndUtc ? new Date(state.controls.customEndUtc) : null;
+
+    if (start && Number.isNaN(start.getTime())) {
+      start = null;
+    }
+    if (end && Number.isNaN(end.getTime())) {
+      end = null;
+    }
+    if (start && end && end < start) {
+      [start, end] = [
+        new Date(localDateInputToUtcStart(formatDateInputValueFromUtc(end))),
+        new Date(localDateInputToUtcEnd(formatDateInputValueFromUtc(start))),
+      ];
+    }
+    if (!start && end) {
+      start = new Date(localDateInputToUtcStart(formatDateInputValueFromUtc(end)));
+    }
+    if (start && !end) {
+      end = new Date(localDateInputToUtcEnd(formatDateInputValueFromUtc(start)));
+    }
+    return { start, end };
+  }
+
+  const durationMs = RANGE_PRESET_DURATIONS_MS[preset];
+  if (!durationMs) {
+    return { start: null, end: now };
+  }
+  return { start: new Date(now.getTime() - durationMs), end: now };
+}
+
+function minimumResolutionForSelection() {
+  const preset = state.controls.rangePreset;
+  if (RANGE_MINIMUM_RESOLUTION[preset]) {
+    return RANGE_MINIMUM_RESOLUTION[preset];
+  }
+  const { start, end } = resolvedFetchBounds(preset);
+  if (!start || !end) {
+    return DEFAULT_RESOLUTION;
+  }
+  const durationMs = Math.max(end.getTime() - start.getTime(), 0);
+  if (durationMs <= 24 * 60 * 60 * 1000) {
+    return "raw";
+  }
+  if (durationMs <= 72 * 60 * 60 * 1000) {
+    return "5m";
+  }
+  if (durationMs <= 7 * 24 * 60 * 60 * 1000) {
+    return "15m";
+  }
+  if (durationMs <= 30 * 24 * 60 * 60 * 1000) {
+    return "1h";
+  }
+  return "3h";
+}
+
+function coarsestResolution(requested, minimum) {
+  const requestedValue = RESOLUTION_ORDER.includes(requested) ? requested : DEFAULT_RESOLUTION;
+  return RESOLUTION_ORDER[Math.max(RESOLUTION_ORDER.indexOf(requestedValue), RESOLUTION_ORDER.indexOf(minimum))];
 }
 
 function populateUtcOffsetOptions() {
@@ -594,149 +444,164 @@ function populateUtcOffsetOptions() {
   elements.utcOffsetInput.value = supportedOffsets.includes(requestedValue) ? requestedValue : DEFAULT_UTC_OFFSET;
 }
 
-function latestVisibleIngestTimestamp(rows = []) {
-  for (let index = rows.length - 1; index >= 0; index -= 1) {
-    if (rows[index].ingest_timestamp_utc) {
-      return rows[index].ingest_timestamp_utc;
-    }
-  }
-  return null;
-}
-
-function ensureCustomRangeFromRows(rows = [], seedPreset = "24h") {
-  if (state.controls.customStartUtc || state.controls.customEndUtc) {
+function setResolutionOptionsState(minimumResolution, appliedResolution = null) {
+  if (!elements.chartAverageInput) {
     return;
   }
+  const minimumIndex = RESOLUTION_ORDER.indexOf(minimumResolution);
+  [...elements.chartAverageInput.options].forEach((option) => {
+    const disabled = RESOLUTION_ORDER.indexOf(option.value) < minimumIndex;
+    option.disabled = disabled;
+  });
 
-  const { start, end } = rangeBoundsForPreset(rows, seedPreset);
-  if (start) {
-    state.controls.customStartUtc = utcDateToIsoString(start);
+  const effectiveValue = appliedResolution || coarsestResolution(state.controls.chartAverage, minimumResolution);
+  if ([...elements.chartAverageInput.options].some((option) => option.value === effectiveValue)) {
+    elements.chartAverageInput.value = effectiveValue;
+    state.controls.chartAverage = effectiveValue;
   }
-  if (end) {
-    state.controls.customEndUtc = utcDateToIsoString(end);
-  }
+
+  elements.resolutionGuidance.textContent = `Minimum resolution for the current range: ${RESOLUTION_LABELS[minimumResolution]}. Finer options are disabled to protect the dashboard.`;
 }
 
-function syncRangeInputsFromState(rows = state.payload?.rows || []) {
+function formatCustomRangeSummary() {
+  const start = formatDateInputValueFromUtc(state.controls.customStartUtc, "start");
+  const end = formatDateInputValueFromUtc(state.controls.customEndUtc, "end");
+  if (start && end) {
+    return `${start} to ${end}`;
+  }
+  if (start) {
+    return `${start} to same day`;
+  }
+  return "Choose start and end dates";
+}
+
+function syncRangeInputsFromState() {
   if (!hasRangeControls) {
     return;
   }
   const isCustomRange = state.controls.rangePreset === "custom";
-  if (isCustomRange) {
-    ensureCustomRangeFromRows(rows);
-  }
-
   elements.rangePresetInput.value = state.controls.rangePreset;
+  elements.customRangeShell.classList.toggle("is-hidden", !isCustomRange);
   elements.rangeStartInput.disabled = !isCustomRange;
   elements.rangeEndInput.disabled = !isCustomRange;
-  elements.rangeStartInput.value = isCustomRange ? formatDateTimeLocalInputValue(state.controls.customStartUtc) : "";
-  elements.rangeEndInput.value = isCustomRange ? formatDateTimeLocalInputValue(state.controls.customEndUtc) : "";
+  elements.rangeStartInput.value = isCustomRange ? formatDateInputValueFromUtc(state.controls.customStartUtc, "start") : "";
+  elements.rangeEndInput.value = isCustomRange ? formatDateInputValueFromUtc(state.controls.customEndUtc, "end") : "";
+  elements.customRangeSummary.textContent = formatCustomRangeSummary();
+
+  if (!isCustomRange) {
+    elements.customRangeDisclosure.open = false;
+  }
 }
 
 function syncCustomRangeFromInputs() {
   if (!hasRangeControls) {
     return;
   }
-  state.controls.customStartUtc = localDateTimeInputToUtc(elements.rangeStartInput.value);
-  state.controls.customEndUtc = localDateTimeInputToUtc(elements.rangeEndInput.value);
+  state.controls.customStartUtc = localDateInputToUtcStart(elements.rangeStartInput.value);
+  state.controls.customEndUtc = localDateInputToUtcEnd(elements.rangeEndInput.value);
+  elements.customRangeSummary.textContent = formatCustomRangeSummary();
 }
 
-function inferTraceGapThresholdMs(points = []) {
-  if (points.length < 2) {
-    return MIN_TRACE_GAP_MS;
-  }
-
-  const deltas = [];
-  for (let index = 1; index < points.length; index += 1) {
-    const deltaMs = points[index].timestampMs - points[index - 1].timestampMs;
-    if (deltaMs > 0) {
-      deltas.push(deltaMs);
-    }
-  }
-
-  if (!deltas.length) {
-    return MIN_TRACE_GAP_MS;
-  }
-
-  deltas.sort((left, right) => left - right);
-  const medianDeltaMs = deltas[Math.floor(deltas.length / 2)];
-  return Math.min(Math.max(medianDeltaMs * TRACE_GAP_FACTOR, MIN_TRACE_GAP_MS), MAX_TRACE_GAP_MS);
+function setConnectionStatus(mode, label) {
+  elements.connectionStatus.textContent = label;
+  elements.connectionStatus.className = `status-pill ${mode}`;
 }
 
-function buildTrace(rows, metricsByKey, key, extra = {}) {
-  const metric = metricsByKey[key];
-  if (!metric) {
-    return null;
-  }
+function updateStatusBar(messages = []) {
+  elements.statusBar.innerHTML = "";
+  messages.forEach((message) => {
+    const node = document.createElement("div");
+    node.className = `status-message ${message.level || ""}`.trim();
+    node.textContent = message.text;
+    elements.statusBar.appendChild(node);
+  });
+}
 
-  const points = [];
-  rows.forEach((row) => {
-    const value = row.derived?.[key];
-    if (value === null || value === undefined) {
-      return;
-    }
-    const eventDate = new Date(row.event_timestamp_utc);
-    if (Number.isNaN(eventDate.getTime())) {
-      return;
-    }
-    points.push({
-      timestampMs: eventDate.getTime(),
-      x: plotTimestamp(row.event_timestamp_utc),
-      y: value,
-      label: formatTimestamp(row.event_timestamp_utc),
+function buildStatusMessages(payload) {
+  const metadata = payload.metadata || {};
+  const messages = [];
+
+  if (metadata.returned_row_count && metadata.raw_row_count && metadata.applied_resolution !== "raw") {
+    messages.push({
+      text: `Charts are showing ${RESOLUTION_LABELS[metadata.applied_resolution]} mean buckets (${metadata.returned_row_count} plotted points from ${metadata.raw_row_count} raw rows). Cards still use the raw latest values.`,
     });
-  });
-
-  if (!points.length) {
-    return null;
   }
 
-  const gapThresholdMs = inferTraceGapThresholdMs(points);
-  const x = [];
-  const y = [];
-  const customdata = [];
-  let gapCount = 0;
+  if (metadata.resolution_auto_coarsened) {
+    messages.push({
+      level: "is-warning",
+      text: `The selected range required a coarser chart resolution. The request was upgraded from ${RESOLUTION_LABELS[metadata.requested_resolution]} to ${RESOLUTION_LABELS[metadata.applied_resolution]}.`,
+    });
+  }
 
-  points.forEach((point, index) => {
-    if (index > 0) {
-      const previousPoint = points[index - 1];
-      if (point.timestampMs - previousPoint.timestampMs > gapThresholdMs) {
-        x.push(null);
-        y.push(null);
-        customdata.push("");
-        gapCount += 1;
-      }
+  return [
+    ...messages,
+    ...(metadata.warnings || []).map((text) => ({
+      level: "is-warning",
+      text,
+    })),
+  ];
+}
+
+function renderCards(payload, target, keys) {
+  const metricsByKey = metricMap(payload.metrics);
+  const latest = payload.latest || {};
+  target.innerHTML = "";
+
+  keys.forEach((key) => {
+    const metric = metricsByKey[key];
+    if (!metric) {
+      return;
+    }
+    const card = document.createElement("article");
+    card.className = "panel metric-card";
+    card.style.setProperty("--metric-accent", CARD_ACCENTS[key] || "#f05028");
+
+    const label = document.createElement("h3");
+    label.textContent = metric.label;
+
+    const value = document.createElement("div");
+    value.className = "metric-value";
+    if (key === "WindDirection") {
+      const primary = document.createElement("span");
+      primary.className = "metric-value-primary";
+      primary.textContent = windDirectionLabel(latest[key]);
+
+      const secondary = document.createElement("span");
+      secondary.className = "metric-value-secondary";
+      secondary.textContent = formatCardValue(metric, latest[key]);
+
+      value.append(primary, secondary);
+    } else {
+      value.textContent = formatCardValue(metric, latest[key]);
     }
 
-    x.push(point.x);
-    y.push(point.y);
-    customdata.push(point.label);
+    const meta = document.createElement("div");
+    meta.className = "metric-meta";
+    meta.innerHTML = `<span>${unitLabel(metric.unit)}</span><span>${metric.category}</span>`;
+
+    card.append(label, value, meta);
+    target.appendChild(card);
   });
+}
 
-  const trace = {
-    type: "scatter",
-    mode: gapCount ? "lines+markers" : "lines",
-    name: metric.label,
-    x,
-    y,
-    connectgaps: false,
-    line: {
-      color: TRACE_COLORS[key] || "#3a86ff",
-      width: 2.6,
-      shape: "linear",
-    },
-    customdata,
-    hovertemplate: `%{customdata}<br>${metric.label}: %{y:.3f} ${unitLabel(metric.unit)}<extra></extra>`,
-  };
+function renderAssumptions(payload) {
+  const items = payload.profile?.assumptions || [];
+  elements.assumptionList.innerHTML = "";
+  items.forEach((item) => {
+    const node = document.createElement("li");
+    node.textContent = item;
+    elements.assumptionList.appendChild(node);
+  });
+}
 
-  if (gapCount) {
-    trace.marker = { size: 4, opacity: 0.72 };
+function windDirectionLabel(value) {
+  if (!Number.isFinite(value)) {
+    return "--";
   }
-
-  return {
-    ...trace,
-    ...extra,
-  };
+  const normalized = ((value % 360) + 360) % 360;
+  const bucket = Math.round(normalized / 22.5) % 16;
+  return COMPASS_LABELS[bucket];
 }
 
 function baseLayout(titleText, options = {}) {
@@ -745,7 +610,7 @@ function baseLayout(titleText, options = {}) {
     paper_bgcolor: "rgba(0,0,0,0)",
     plot_bgcolor: BRAND_PANEL_TINT,
     showlegend: true,
-    font: { family: "Space Grotesk, sans-serif", color: BRAND_INK },
+    font: { family: "Jost, sans-serif", color: BRAND_INK },
     title: {
       text: titleText,
       x: 0,
@@ -793,6 +658,90 @@ function renderEmptyPlot(target, titleText, message) {
   );
 }
 
+function tracePoints(rows, key) {
+  const points = [];
+  rows.forEach((row) => {
+    const value = row.derived?.[key];
+    if (value === null || value === undefined) {
+      return;
+    }
+    if (key === "WindDirection" &&
+        (!Number.isFinite(value) || !Number.isFinite(row.derived.WindSpeed) || row.derived.WindSpeed < 0)) return;
+    const eventDate = new Date(row.event_timestamp_utc);
+    if (Number.isNaN(eventDate.getTime())) {
+      return;
+    }
+    points.push({
+      x: plotTimestamp(row.event_timestamp_utc),
+      y: key === "WindDirection" ? ((value % 360) + 360) % 360 : value,
+      label: formatTimestamp(row.event_timestamp_utc),
+      rawValue: value,
+    });
+  });
+  return points;
+}
+
+function buildLineTrace(rows, metricsByKey, key, extra = {}) {
+  const metric = metricsByKey[key];
+  if (!metric) {
+    return null;
+  }
+  const points = tracePoints(rows, key);
+  if (!points.length) {
+    return null;
+  }
+  const hovertemplate = key === "WindDirection"
+    ? "%{customdata}<br>Wind Direction: %{text} (%{y:.1f}°)<extra></extra>"
+    : `%{customdata}<br>${metric.label}: %{y:.3f} ${unitLabel(metric.unit)}<extra></extra>`;
+
+  return {
+    type: "scatter",
+    mode: "lines",
+    name: metric.label,
+    x: points.map((point) => point.x),
+    y: points.map((point) => point.y),
+    text: key === "WindDirection" ? points.map((point) => windDirectionLabel(point.rawValue)) : undefined,
+    line: {
+      color: TRACE_COLORS[key] || "#f05028",
+      width: 2.5,
+    },
+    customdata: points.map((point) => point.label),
+    hovertemplate,
+    ...extra,
+  };
+}
+
+function buildScatterTrace(rows, metricsByKey, key, extra = {}) {
+  const metric = metricsByKey[key];
+  if (!metric) {
+    return null;
+  }
+  const points = tracePoints(rows, key);
+  if (!points.length) {
+    return null;
+  }
+  const hovertemplate = key === "WindDirection"
+    ? "%{customdata}<br>Wind Direction: %{text} (%{y:.1f}°)<extra></extra>"
+    : `%{customdata}<br>${metric.label}: %{y:.3f} ${unitLabel(metric.unit)}<extra></extra>`;
+
+  return {
+    type: "scatter",
+    mode: "markers",
+    name: metric.label,
+    x: points.map((point) => point.x),
+    y: points.map((point) => point.y),
+    text: key === "WindDirection" ? points.map((point) => windDirectionLabel(point.rawValue)) : undefined,
+    marker: {
+      color: TRACE_COLORS[key] || "#f05028",
+      size: 6,
+      opacity: 0.75,
+    },
+    customdata: points.map((point) => point.label),
+    hovertemplate,
+    ...extra,
+  };
+}
+
 function renderPlot(target, titleText, traces, layoutOptions, emptyMessage) {
   if (traces.length) {
     Plotly.react(target, traces, baseLayout(titleText, layoutOptions), {
@@ -804,36 +753,43 @@ function renderPlot(target, titleText, traces, layoutOptions, emptyMessage) {
   renderEmptyPlot(target, titleText, emptyMessage);
 }
 
-function renderWeatherCharts(payload, chartRows) {
+function windDirectionAxisOptions() {
+  return {
+    title: "",
+    range: [0, 360],
+    tickmode: "array",
+    tickvals: COMPASS_TICK_VALS,
+    ticktext: COMPASS_TICK_TEXT,
+    gridcolor: BRAND_GRID,
+  };
+}
+
+function renderWeatherCharts(payload) {
   const metricsByKey = metricMap(payload.metrics);
-  const rows = chartRows;
+  const rows = payload.rows || [];
 
   renderPlot(
     elements.weatherShortwaveChart,
     "W/m²",
     [
-      buildTrace(rows, metricsByKey, "SW_Downwelling"),
-      buildTrace(rows, metricsByKey, "SW_Upwelling"),
-      buildTrace(rows, metricsByKey, "SW2_Downwelling"),
-      buildTrace(rows, metricsByKey, "SW2_Upwelling"),
+      buildLineTrace(rows, metricsByKey, "SW_Downwelling"),
+      buildLineTrace(rows, metricsByKey, "SW_Upwelling"),
     ].filter(Boolean),
-    {
-      yaxis: { title: "W/m²", gridcolor: BRAND_GRID },
-    },
+    { yaxis: { title: "W/m²", gridcolor: BRAND_GRID } },
     "Waiting for shortwave data."
   );
 
   renderPlot(
     elements.weatherAtmosphereChart,
-    "Temperature vs humidity",
+    "Air temperature and relative humidity",
     [
-      buildTrace(rows, metricsByKey, "Temperature"),
-      buildTrace(rows, metricsByKey, "Humidity", { yaxis: "y2" }),
+      buildLineTrace(rows, metricsByKey, "Temperature"),
+      buildLineTrace(rows, metricsByKey, "Humidity", { yaxis: "y2" }),
     ].filter(Boolean),
     {
       yaxis: { title: "°C", gridcolor: BRAND_GRID },
       yaxis2: {
-        title: "%RH",
+        title: "%",
         overlaying: "y",
         side: "right",
         showgrid: false,
@@ -844,167 +800,184 @@ function renderWeatherCharts(payload, chartRows) {
 
   renderPlot(
     elements.weatherPressureChart,
-    "Pressure",
-    [buildTrace(rows, metricsByKey, "Pressure")].filter(Boolean),
-    {
-      yaxis: { title: "kPa", gridcolor: BRAND_GRID },
-    },
-    "Waiting for pressure data."
+    "Air pressure",
+    [buildLineTrace(rows, metricsByKey, "Pressure")].filter(Boolean),
+    { yaxis: { title: "kPa", gridcolor: BRAND_GRID } },
+    "Waiting for air pressure data."
   );
 
   renderPlot(
     elements.weatherWindChart,
-    "Direction with speed overlay",
-    [
-      buildTrace(rows, metricsByKey, "WindDirection"),
-      buildTrace(rows, metricsByKey, "WindSpeed", { yaxis: "y2" }),
-    ].filter(Boolean),
-    {
-      yaxis: {
-        title: "°",
-        range: [0, 360],
-        gridcolor: BRAND_GRID,
-      },
-      yaxis2: {
-        title: "m/s",
-        overlaying: "y",
-        side: "right",
-        showgrid: false,
-      },
-    },
-    "Waiting for wind telemetry."
+    "Wind speed",
+    [buildLineTrace(rows, metricsByKey, "WindSpeed")].filter(Boolean),
+    { yaxis: { title: "mph", gridcolor: BRAND_GRID } },
+    "Waiting for wind speed data."
+  );
+
+  renderPlot(
+    elements.weatherWindDirectionChart,
+    "Wind direction",
+    [buildScatterTrace(rows, metricsByKey, "WindDirection")].filter(Boolean),
+    { yaxis: windDirectionAxisOptions() },
+    "Waiting for wind direction data."
   );
 
   renderPlot(
     elements.weatherLongwaveChart,
-    "Longwave",
+    "W/m²",
     [
-      buildTrace(rows, metricsByKey, "LW_Downwelling"),
-      buildTrace(rows, metricsByKey, "LW_Upwelling"),
+      buildLineTrace(rows, metricsByKey, "LW_Downwelling"),
+      buildLineTrace(rows, metricsByKey, "LW_Upwelling"),
     ].filter(Boolean),
-    {
-      yaxis: { title: "W/m²", gridcolor: BRAND_GRID },
-    },
-    "No longwave values in the current feed yet."
+    { yaxis: { title: "W/m²", gridcolor: BRAND_GRID } },
+    "Waiting for longwave data."
   );
 }
 
-function renderFullCharts(payload, chartRows) {
+function renderFullCharts(payload) {
   const metricsByKey = metricMap(payload.metrics);
-  const rows = chartRows;
+  const rows = payload.rows || [];
 
   renderPlot(
     elements.shortwaveChart,
     "W/m²",
     [
-      buildTrace(rows, metricsByKey, "SW_Downwelling"),
-      buildTrace(rows, metricsByKey, "SW_Upwelling"),
-      buildTrace(rows, metricsByKey, "SW2_Downwelling"),
-      buildTrace(rows, metricsByKey, "SW2_Upwelling"),
+      buildLineTrace(rows, metricsByKey, "SW_Downwelling"),
+      buildLineTrace(rows, metricsByKey, "SW_Upwelling"),
     ].filter(Boolean),
-    {
-      yaxis: { title: "W/m²", gridcolor: BRAND_GRID },
-    },
+    { yaxis: { title: "W/m²", gridcolor: BRAND_GRID } },
     "Waiting for shortwave data."
   );
 
   renderPlot(
+    elements.albedoChart,
+    "Albedo",
+    [buildLineTrace(rows, metricsByKey, "Albedo")].filter(Boolean),
+    { yaxis: { title: "%", gridcolor: BRAND_GRID } },
+    "Waiting for daytime shortwave data."
+  );
+
+  renderPlot(
+    elements.netShortwaveChart,
+    "Net shortwave radiation",
+    [buildLineTrace(rows, metricsByKey, "NetShortwaveRadiation")].filter(Boolean),
+    { yaxis: { title: "W/m²", gridcolor: BRAND_GRID } },
+    "Waiting for net shortwave data."
+  );
+
+  renderPlot(
     elements.atmosphereChart,
-    "Temperature vs humidity",
+    "Air temperature and relative humidity",
     [
-      buildTrace(rows, metricsByKey, "Temperature"),
-      buildTrace(rows, metricsByKey, "Humidity", { yaxis: "y2" }),
+      buildLineTrace(rows, metricsByKey, "Temperature"),
+      buildLineTrace(rows, metricsByKey, "Humidity", { yaxis: "y2" }),
     ].filter(Boolean),
     {
       yaxis: { title: "°C", gridcolor: BRAND_GRID },
-      yaxis2: {
-        title: "%RH",
-        overlaying: "y",
-        side: "right",
-        showgrid: false,
-      },
+      yaxis2: { title: "%", overlaying: "y", side: "right", showgrid: false },
     },
     "Waiting for atmosphere data."
   );
 
   renderPlot(
     elements.pressureChart,
-    "Pressure",
-    [buildTrace(rows, metricsByKey, "Pressure")].filter(Boolean),
-    {
-      yaxis: { title: "kPa", gridcolor: BRAND_GRID },
-    },
-    "Waiting for pressure data."
+    "Air pressure",
+    [buildLineTrace(rows, metricsByKey, "Pressure")].filter(Boolean),
+    { yaxis: { title: "kPa", gridcolor: BRAND_GRID } },
+    "Waiting for air pressure data."
   );
 
   renderPlot(
     elements.tiltChart,
     "Tilt",
     [
-      buildTrace(rows, metricsByKey, "InclineX"),
-      buildTrace(rows, metricsByKey, "InclineY"),
+      buildLineTrace(rows, metricsByKey, "InclineX"),
+      buildLineTrace(rows, metricsByKey, "InclineY"),
     ].filter(Boolean),
-    {
-      yaxis: { title: "°", gridcolor: BRAND_GRID },
-    },
-    "Inclinometer values have not appeared yet."
+    { yaxis: { title: "°", gridcolor: BRAND_GRID } },
+    "Waiting for tilt data."
   );
 
   renderPlot(
     elements.snowChart,
     "Snow depth",
-    [buildTrace(rows, metricsByKey, "SnowDepth")].filter(Boolean),
-    {
-      yaxis: { title: "mm", gridcolor: BRAND_GRID },
-    },
-    "Waiting for snow depth telemetry."
+    [buildLineTrace(rows, metricsByKey, "SnowDepth")].filter(Boolean),
+    { yaxis: { title: "mm", gridcolor: BRAND_GRID } },
+    "Waiting for snow depth data."
   );
 
   renderPlot(
     elements.windChart,
-    "Direction with speed overlay",
-    [
-      buildTrace(rows, metricsByKey, "WindDirection"),
-      buildTrace(rows, metricsByKey, "WindSpeed", { yaxis: "y2" }),
-    ].filter(Boolean),
-    {
-      yaxis: {
-        title: "°",
-        range: [0, 360],
-        gridcolor: BRAND_GRID,
-      },
-      yaxis2: {
-        title: "m/s",
-        overlaying: "y",
-        side: "right",
-        showgrid: false,
-      },
-    },
-    "Waiting for wind telemetry."
+    "Wind speed",
+    [buildLineTrace(rows, metricsByKey, "WindSpeed")].filter(Boolean),
+    { yaxis: { title: "mph", gridcolor: BRAND_GRID } },
+    "Waiting for wind speed data."
+  );
+
+  renderPlot(
+    elements.windDirectionChart,
+    "Wind direction",
+    [buildScatterTrace(rows, metricsByKey, "WindDirection")].filter(Boolean),
+    { yaxis: windDirectionAxisOptions() },
+    "Waiting for wind direction data."
   );
 
   renderPlot(
     elements.longwaveChart,
-    "Longwave",
+    "W/m²",
     [
-      buildTrace(rows, metricsByKey, "LW_Downwelling"),
-      buildTrace(rows, metricsByKey, "LW_Upwelling"),
+      buildLineTrace(rows, metricsByKey, "LW_Downwelling"),
+      buildLineTrace(rows, metricsByKey, "LW_Upwelling"),
     ].filter(Boolean),
-    {
-      yaxis: { title: "W/m²", gridcolor: BRAND_GRID },
-    },
-    "No longwave values in the current feed yet."
+    { yaxis: { title: "W/m²", gridcolor: BRAND_GRID } },
+    "Waiting for longwave data."
+  );
+
+  renderPlot(
+    elements.netLongwaveChart,
+    "Net longwave radiation",
+    [buildLineTrace(rows, metricsByKey, "NetLongwaveRadiation")].filter(Boolean),
+    { yaxis: { title: "W/m²", gridcolor: BRAND_GRID } },
+    "Waiting for net longwave data."
+  );
+
+  renderPlot(
+    elements.netRadiationChart,
+    "Total net radiation",
+    [buildLineTrace(rows, metricsByKey, "NetRadiation")].filter(Boolean),
+    { yaxis: { title: "W/m²", gridcolor: BRAND_GRID } },
+    "Waiting for total net radiation data."
   );
 }
 
-function renderCharts(payload, chartRows = getChartRows(payload)) {
+function activeChartElements(tab = state.activeTab) {
+  const keys = tab === "full" ? FULL_CHART_ELEMENT_KEYS : WEATHER_CHART_ELEMENT_KEYS;
+  return keys.map((key) => elements[key]).filter(Boolean);
+}
+
+function resizeCharts(tab = state.activeTab) {
+  if (!window.Plotly?.Plots) {
+    return;
+  }
+  requestAnimationFrame(() => {
+    activeChartElements(tab).forEach((chart) => {
+      window.Plotly.Plots.resize(chart);
+    });
+  });
+}
+
+function renderCharts(payload, tab = state.activeTab) {
   if (!window.Plotly) {
     updateStatusBar([{ level: "is-error", text: "Plotly failed to load, so the charts could not render." }]);
     return;
   }
 
-  renderWeatherCharts(payload, chartRows);
-  renderFullCharts(payload, chartRows);
+  if (tab === "full") {
+    renderFullCharts(payload);
+  } else {
+    renderWeatherCharts(payload);
+  }
+  resizeCharts(tab);
 }
 
 function updateStationOptions(payload) {
@@ -1012,17 +985,14 @@ function updateStationOptions(payload) {
   if (!availableStations.length) {
     return;
   }
-
   const previousValue = state.controls.station;
   elements.stationInput.innerHTML = "";
-
   availableStations.forEach((station) => {
     const option = document.createElement("option");
     option.value = station.id;
     option.textContent = station.label;
     elements.stationInput.appendChild(option);
   });
-
   const hasPrevious = availableStations.some((station) => station.id === previousValue);
   elements.stationInput.value = hasPrevious ? previousValue : availableStations[0].id;
   state.controls.station = elements.stationInput.value;
@@ -1030,42 +1000,40 @@ function updateStationOptions(payload) {
 
 function updateMetadata(payload) {
   const metadata = payload.metadata || {};
-  const visibleRows = getVisibleRows(payload.rows || []);
-  const totalRows = payload.rows?.length ?? 0;
-  elements.rowCount.textContent =
-    visibleRows.length === totalRows ? `${visibleRows.length}` : `${visibleRows.length} / ${totalRows}`;
-  elements.latestEvent.textContent = visibleRows.length
-    ? formatTimestamp(visibleRows[visibleRows.length - 1].event_timestamp_utc)
+  elements.rowCount.textContent = metadata.returned_row_count
+    ? `${metadata.returned_row_count} / ${metadata.raw_row_count || metadata.returned_row_count}`
     : "--";
-  elements.lastModified.textContent = visibleRows.length ? formatTimestamp(latestVisibleIngestTimestamp(visibleRows)) : "--";
+  elements.latestEvent.textContent = formatTimestamp(metadata.latest_event_timestamp_utc);
+  elements.lastModified.textContent = formatTimestamp(metadata.latest_ingest_timestamp_utc);
   elements.sourceFiles.textContent = (metadata.source_files || [])
     .filter((file) => !file.missing)
     .map((file) => file.name)
     .join(" | ") || "--";
   elements.stationName.textContent = metadata.station_label || "--";
+  elements.appliedResolution.textContent = metadata.applied_resolution
+    ? `${RESOLUTION_LABELS[metadata.applied_resolution]} minimum`
+    : "--";
+  elements.moduleState.textContent = metadata.applied_resolution
+    ? `${metadata.range_preset} | requested ${metadata.requested_resolution} | applied ${metadata.applied_resolution}`
+    : "--";
 
   if (metadata.source_mode === "live-s3") {
     setConnectionStatus("is-live", "Live");
-    return;
-  }
-  if (metadata.source_mode === "partial-live") {
-    setConnectionStatus("is-loading", "Partial");
-    return;
-  }
-  if (metadata.source_mode === "unavailable") {
+  } else if (metadata.source_mode === "partial-live") {
+    setConnectionStatus("is-warning", "Partial");
+  } else if (metadata.source_mode === "unavailable") {
     setConnectionStatus("is-error", "Offline");
-    return;
+  } else {
+    setConnectionStatus("is-loading", "Loading");
   }
-  setConnectionStatus("is-loading", "Loading");
 }
 
 function updateQueryString() {
   const params = new URLSearchParams();
-  params.set("environment", state.controls.environment);
   params.set("station", state.controls.station);
   params.set("tab", state.activeTab);
   params.set("range", state.controls.rangePreset);
-  params.set("chartAverage", state.controls.chartAverage);
+  params.set("resolution", state.controls.chartAverage);
   params.set("utcOffset", state.controls.utcOffset);
   if (state.controls.rangePreset === "custom" && state.controls.customStartUtc) {
     params.set("start", state.controls.customStartUtc);
@@ -1079,8 +1047,9 @@ function updateQueryString() {
 
 function apiUrl() {
   const params = new URLSearchParams();
-  params.set("environment", state.controls.environment);
   params.set("station", state.controls.station);
+  params.set("range", state.controls.rangePreset);
+  params.set("resolution", state.controls.chartAverage);
   const { start, end } = resolvedFetchBounds();
   if (start) {
     params.set("start", utcDateToIsoString(start));
@@ -1092,65 +1061,81 @@ function apiUrl() {
   return `/api/telemetry?${params.toString()}`;
 }
 
-function syncControlsFromInputs() {
-  state.controls.environment = elements.environmentInput.value.trim() || "prod";
-  state.controls.station = elements.stationInput.value;
-  state.controls.rangePreset = hasRangeControls ? elements.rangePresetInput.value || DEFAULT_RANGE_PRESET : DEFAULT_RANGE_PRESET;
-  state.controls.chartAverage = elements.chartAverageInput?.value || DEFAULT_CHART_AVERAGE;
-  state.controls.utcOffset = hasUtcOffsetControl ? elements.utcOffsetInput.value || DEFAULT_UTC_OFFSET : DEFAULT_UTC_OFFSET;
-  state.pollIntervalMs = Number.parseInt(elements.pollIntervalInput.value, 10) || 5 * 60 * 1000;
-  updateQueryString();
+function windRoseUrl() {
+  const meta = state.payload.metadata;
+  const params = new URLSearchParams(state.telemetryQuery);
+  params.set("resolution", meta.applied_resolution);
+  params.set("start", meta.requested_start_timestamp_utc);
+  params.set("end", meta.requested_end_timestamp_utc);
+  params.set("_", Date.now().toString());
+  return `/api/windrose?${params.toString()}`;
 }
 
-function setActiveTab(tab, syncHistory = true) {
+function syncControlsFromInputs() {
+  state.controls.station = elements.stationInput.value;
+  state.controls.rangePreset = hasRangeControls ? elements.rangePresetInput.value || DEFAULT_RANGE_PRESET : DEFAULT_RANGE_PRESET;
+  state.controls.chartAverage = elements.chartAverageInput?.value || DEFAULT_RESOLUTION;
+  state.controls.utcOffset = hasUtcOffsetControl ? elements.utcOffsetInput.value || DEFAULT_UTC_OFFSET : DEFAULT_UTC_OFFSET;
+}
+
+function scrollToPanel(panelId) {
+  if (!panelId) {
+    return;
+  }
+  const target = document.getElementById(panelId);
+  if (target) {
+    target.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+}
+
+function setActiveTab(tab, syncHistory = true, shouldScroll = false) {
   if (!VALID_TABS.has(tab)) {
     return;
   }
-
   state.activeTab = tab;
   elements.weatherView.classList.toggle("is-active", tab === "weather");
   elements.fullView.classList.toggle("is-active", tab === "full");
-
   elements.tabButtons.forEach((button) => {
     const isActive = button.dataset.tabTarget === tab;
     button.classList.toggle("is-active", isActive);
     button.setAttribute("aria-pressed", String(isActive));
   });
 
+  if (state.payload) {
+    renderCharts(state.payload, tab);
+    if (tab === "weather") {
+      renderWindRose();
+    }
+  }
+
   if (syncHistory) {
     updateQueryString();
+  }
+  if (shouldScroll) {
+    const targetId = tab === "full" ? "full-view" : "weather-view";
+    scrollToPanel(targetId);
   }
 }
 
 function syncInputsFromQueryString() {
   const params = new URLSearchParams(window.location.search);
-  const environment = params.get("environment");
   const station = params.get("station");
   const rangeValue = params.get("range");
-  const chartAverage = params.get("chartAverage");
-  const legacyWindowValue = params.get("window");
+  const resolution = params.get("resolution") || params.get("chartAverage");
   const customStartUtc = params.get("start");
   const customEndUtc = params.get("end");
   const tab = params.get("tab");
   const utcOffset = params.get("utcOffset");
 
-  if (environment) {
-    elements.environmentInput.value = environment;
-  }
   if (station) {
     elements.stationInput.value = station;
   }
-  if (hasRangeControls && rangeValue && [...elements.rangePresetInput.options].some((option) => option.value === rangeValue)) {
+  if (rangeValue && [...elements.rangePresetInput.options].some((option) => option.value === rangeValue)) {
     state.controls.rangePreset = rangeValue;
-  } else if (legacyWindowValue === "all") {
-    state.controls.rangePreset = "all";
   }
-  if (chartAverage && elements.chartAverageInput && [...elements.chartAverageInput.options].some((option) => option.value === chartAverage)) {
-    state.controls.chartAverage = chartAverage;
-    elements.chartAverageInput.value = chartAverage;
-  }
-  if (utcOffset && utcOffsetOptions().includes(utcOffset)) {
-    state.controls.utcOffset = utcOffset;
+  if (resolution && RESOLUTION_ORDER.includes(resolution)) {
+    state.controls.chartAverage = resolution;
+    elements.chartAverageInput.value = resolution;
   }
   if (customStartUtc) {
     state.controls.customStartUtc = customStartUtc;
@@ -1158,24 +1143,23 @@ function syncInputsFromQueryString() {
   if (customEndUtc) {
     state.controls.customEndUtc = customEndUtc;
   }
+  if (utcOffset && utcOffsetOptions().includes(utcOffset)) {
+    state.controls.utcOffset = utcOffset;
+  }
 
   populateUtcOffsetOptions();
   syncRangeInputsFromState();
+  setResolutionOptionsState(minimumResolutionForSelection());
   syncControlsFromInputs();
-  setActiveTab(VALID_TABS.has(tab) ? tab : "weather", false);
+  setActiveTab(VALID_TABS.has(tab) ? tab : "weather", false, false);
 }
 
 function schedulePolling() {
   clearTimeout(state.timerId);
   clearInterval(state.countdownId);
 
-  if (state.paused) {
-    elements.nextRefresh.textContent = "Paused";
-    return;
-  }
-
-  state.nextRefreshAt = Date.now() + state.pollIntervalMs;
-  elements.nextRefresh.textContent = `${Math.round(state.pollIntervalMs / 1000)}s`;
+  state.nextRefreshAt = Date.now() + DEFAULT_POLL_INTERVAL_MS;
+  elements.nextRefresh.textContent = `${Math.round(DEFAULT_POLL_INTERVAL_MS / 1000)}s`;
 
   state.countdownId = window.setInterval(() => {
     const remainingMs = Math.max(state.nextRefreshAt - Date.now(), 0);
@@ -1184,7 +1168,46 @@ function schedulePolling() {
 
   state.timerId = window.setTimeout(() => {
     loadTelemetry({ preserveMessages: true });
-  }, state.pollIntervalMs);
+  }, DEFAULT_POLL_INTERVAL_MS);
+}
+
+function clearWindRoseObjectUrl() {
+  if (state.windRoseUrl) {
+    URL.revokeObjectURL(state.windRoseUrl);
+    state.windRoseUrl = null;
+  }
+}
+
+async function renderWindRose() {
+  if (state.activeTab !== "weather") {
+    return;
+  }
+
+  clearWindRoseObjectUrl();
+  elements.weatherWindRoseImage.classList.add("is-hidden");
+  elements.weatherWindRoseEmpty.textContent = "Loading wind rose.";
+
+  try {
+    const response = await fetch(windRoseUrl(), { cache: "no-store" });
+    if (!response.ok) {
+      let errorMessage = "Wind rose request failed.";
+      try {
+        const payload = await response.json();
+        errorMessage = payload.error || errorMessage;
+      } catch (error) {
+        errorMessage = response.statusText || errorMessage;
+      }
+      throw new Error(errorMessage);
+    }
+
+    const blob = await response.blob();
+    state.windRoseUrl = URL.createObjectURL(blob);
+    elements.weatherWindRoseImage.src = state.windRoseUrl;
+    elements.weatherWindRoseImage.classList.remove("is-hidden");
+    elements.weatherWindRoseEmpty.textContent = "";
+  } catch (error) {
+    elements.weatherWindRoseEmpty.textContent = error.message || "Wind rose unavailable for the current selection.";
+  }
 }
 
 async function loadTelemetry({ preserveMessages = false } = {}) {
@@ -1198,117 +1221,160 @@ async function loadTelemetry({ preserveMessages = false } = {}) {
   }
 
   try {
-    const response = await fetch(apiUrl(), { cache: "no-store" });
+    const url = apiUrl();
+    const response = await fetch(url, { cache: "no-store" });
     const payload = await response.json();
     if (!response.ok) {
       throw new Error(payload.error || "Telemetry request failed");
     }
 
     updateStationOptions(payload);
+    state.telemetryQuery = url.split("?")[1];
     state.payload = payload;
-    syncRangeInputsFromState(payload.rows || []);
-    const chartRows = getChartRows(payload);
+    const metadata = payload.metadata || {};
+    state.controls.chartAverage = metadata.applied_resolution || state.controls.chartAverage;
+    elements.chartAverageInput.value = state.controls.chartAverage;
+    setResolutionOptionsState(metadata.minimum_resolution || minimumResolutionForSelection(), state.controls.chartAverage);
     renderCards(payload, elements.weatherMetricCards, WEATHER_CARD_KEYS);
     renderCards(payload, elements.fullMetricCards, FULL_CARD_KEYS);
     renderAssumptions(payload);
     updateMetadata(payload);
-    renderCharts(payload, chartRows);
-    updateStatusBar(buildStatusMessages(payload, chartRows));
+    renderCharts(payload, state.activeTab);
+    updateStatusBar(buildStatusMessages(payload));
+    updateQueryString();
+
+    if (state.activeTab === "weather") {
+      await renderWindRose();
+    }
   } catch (error) {
     setConnectionStatus("is-error", "Error");
     updateStatusBar([{ level: "is-error", text: error.message || "Unknown error while loading telemetry." }]);
+    elements.weatherWindRoseImage.classList.add("is-hidden");
+    elements.weatherWindRoseEmpty.textContent = "Wind rose unavailable while telemetry is failing.";
   } finally {
     state.requestInFlight = false;
     schedulePolling();
   }
 }
 
-function togglePause() {
-  state.paused = !state.paused;
-  elements.pauseButton.textContent = state.paused ? "Resume Polling" : "Pause Polling";
-  schedulePolling();
-  if (!state.paused) {
-    loadTelemetry({ preserveMessages: true });
+function applyResolutionGuardrailFromInputs() {
+  if (state.controls.rangePreset === "custom") {
+    syncCustomRangeFromInputs();
   }
+  const minimum = minimumResolutionForSelection();
+  const effective = coarsestResolution(state.controls.chartAverage, minimum);
+  setResolutionOptionsState(minimum, effective);
+}
+
+function handleJumpSelection(event) {
+  const panelId = event.target.value;
+  if (!panelId) {
+    return;
+  }
+  scrollToPanel(panelId);
 }
 
 function initializeEvents() {
   elements.form.addEventListener("submit", (event) => {
     event.preventDefault();
     syncControlsFromInputs();
-    if (state.controls.rangePreset === "custom") {
-      syncCustomRangeFromInputs();
-    }
+    applyResolutionGuardrailFromInputs();
     updateQueryString();
     loadTelemetry();
   });
 
-  elements.refreshButton.addEventListener("click", () => {
-    syncControlsFromInputs();
-    if (state.controls.rangePreset === "custom") {
-      syncCustomRangeFromInputs();
-    }
-    updateQueryString();
-    loadTelemetry();
-  });
-
-  elements.pauseButton.addEventListener("click", togglePause);
   if (hasRangeControls) {
     elements.rangePresetInput.addEventListener("change", () => {
-      const previousRangePreset = state.controls.rangePreset;
       syncControlsFromInputs();
-      if (state.controls.rangePreset === "custom") {
-        ensureCustomRangeFromRows(state.payload?.rows || [], previousRangePreset);
+      if (state.controls.rangePreset === "custom" && !state.controls.customStartUtc && state.payload?.metadata?.requested_start_timestamp_utc) {
+        state.controls.customStartUtc = state.payload.metadata.requested_start_timestamp_utc;
+        state.controls.customEndUtc = state.payload.metadata.requested_end_timestamp_utc || "";
+        elements.customRangeDisclosure.open = true;
       }
-      syncRangeInputsFromState(state.payload?.rows || []);
+      syncRangeInputsFromState();
+      applyResolutionGuardrailFromInputs();
       updateQueryString();
       loadTelemetry({ preserveMessages: true });
     });
+
     elements.rangeStartInput.addEventListener("change", () => {
       syncCustomRangeFromInputs();
+      applyResolutionGuardrailFromInputs();
       updateQueryString();
       loadTelemetry({ preserveMessages: true });
     });
+
     elements.rangeEndInput.addEventListener("change", () => {
       syncCustomRangeFromInputs();
+      applyResolutionGuardrailFromInputs();
       updateQueryString();
       loadTelemetry({ preserveMessages: true });
     });
   }
+
+  elements.stationInput.addEventListener("change", () => {
+    syncControlsFromInputs();
+    updateQueryString();
+    loadTelemetry({ preserveMessages: true });
+  });
+
   if (hasUtcOffsetControl) {
     elements.utcOffsetInput.addEventListener("change", () => {
       syncControlsFromInputs();
-      syncRangeInputsFromState(state.payload?.rows || []);
-      if (state.payload) {
-        const chartRows = getChartRows(state.payload);
-        updateMetadata(state.payload);
-        renderCharts(state.payload, chartRows);
-        updateStatusBar(buildStatusMessages(state.payload, chartRows));
+      if (["custom", "all"].includes(state.controls.rangePreset)) {
+        applyResolutionGuardrailFromInputs();
+        loadTelemetry();
+        return;
       }
+      syncRangeInputsFromState();
+      if (state.payload) {
+        updateMetadata(state.payload);
+        renderCharts(state.payload, state.activeTab);
+      }
+      updateQueryString();
     });
   }
+
   if (elements.chartAverageInput) {
     elements.chartAverageInput.addEventListener("change", () => {
       syncControlsFromInputs();
-      if (state.payload) {
-        const chartRows = getChartRows(state.payload);
-        renderCharts(state.payload, chartRows);
-        updateStatusBar(buildStatusMessages(state.payload, chartRows));
-      }
+      applyResolutionGuardrailFromInputs();
+      updateQueryString();
+      loadTelemetry({ preserveMessages: true });
     });
   }
 
   elements.tabButtons.forEach((button) => {
     button.addEventListener("click", () => {
-      setActiveTab(button.dataset.tabTarget);
+      setActiveTab(button.dataset.tabTarget, true, false);
     });
+  });
+
+  elements.tabNavLinks.forEach((link) => {
+    link.addEventListener("click", (event) => {
+      const tab = link.dataset.tabNav;
+      if (!tab) {
+        return;
+      }
+      event.preventDefault();
+      setActiveTab(tab, true, true);
+    });
+  });
+
+  elements.weatherJumpInput.addEventListener("change", handleJumpSelection);
+  elements.fullJumpInput.addEventListener("change", handleJumpSelection);
+
+  window.addEventListener("resize", () => {
+    resizeCharts(state.activeTab);
   });
 }
 
 function initialize() {
+  populateUtcOffsetOptions();
   syncInputsFromQueryString();
   initializeEvents();
   loadTelemetry();
 }
 
+window.addEventListener("beforeunload", clearWindRoseObjectUrl);
 window.addEventListener("load", initialize);
