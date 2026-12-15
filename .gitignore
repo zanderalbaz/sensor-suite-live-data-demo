@@ -10,5 +10,6 @@ Thumbs.db
 *_tmp.*
 check_*_out.txt
 nginx/realip.prod.conf
+nginx/origin-verify.prod.secret
 _cmd_out.txt
 _pip_out.txt

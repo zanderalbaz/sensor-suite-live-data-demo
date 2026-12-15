@@ -1,2 +1,3 @@
 realip.prod.conf
+origin-verify.prod.secret
 *.example
