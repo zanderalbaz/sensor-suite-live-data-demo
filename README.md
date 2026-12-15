@@ -69,8 +69,9 @@ Open `http://127.0.0.1:8000`. The local entry point runs the Flask application w
 gunicorn --config gunicorn.conf.py server:app
 ```
 
-The container uses two synchronous workers, one thread per worker, and a
-provisional 60-second worker timeout. The application keeps its 25-second
+The base container config uses two synchronous workers, one thread per worker, and a
+provisional 60-second worker timeout; `compose.small.yaml` sets a single worker for the
+temporary `t3.small` deployment. The application keeps its 25-second
 upstream retrieval deadline; the 60-second Gunicorn timeout and 70-second Nginx
 upstream timeout leave room for post-processing on the 90-day workload, whose
 benchmark peaked at 27.3 seconds and 785 MB process memory. Nginx and Gunicorn
@@ -113,25 +114,46 @@ the application-level limiter enabled by default.
   proxying, Nginx replaces `X-Forwarded-For` and `X-Real-IP` with that address
   and strips other forwarding headers.
 - Production/CloudFront mode: `compose.prod.yaml` publishes port `80` (not
-  `127.0.0.1:8080`) and mounts `nginx/realip.prod.conf` over
-  `/etc/nginx/realip.conf`. Copy `nginx/realip.prod.conf.example` and populate
-  only verified CloudFront origin-facing CIDRs with `real_ip_header
-  X-Forwarded-For;` and `real_ip_recursive off;`. Startup fails if no range is
-  configured, if a wildcard `0.0.0.0/0` or `::/0` is supplied, or if the required
-  directives are missing. Do not commit the operator file.
+  `127.0.0.1:8080`), mounts `nginx/realip.prod.conf` over
+  `/etc/nginx/realip.conf`, and mounts `./nginx` read-only for the operator
+  `origin-verify.prod.secret`. Copy `nginx/realip.prod.conf.example` and populate
+  only verified `CLOUDFRONT_ORIGIN_FACING` ranges with `real_ip_header
+  X-Forwarded-For;` and `real_ip_recursive off;`. Copy
+  `nginx/origin-verify.prod.secret.example` and replace it with exactly 64
+  hexadecimal characters matching the CloudFront origin custom header
+  `X-RMBL-Origin-Verify`; Nginx returns `403` unless the exact header value is
+  present and strips the header before proxying. Startup fails if no real-IP range
+  is configured, if a wildcard `0.0.0.0/0` or `::/0` is supplied, if the required
+  directives are missing, or if the origin secret is missing, a placeholder, or
+  malformed. Do not commit either operator file.
 
 ```bash
 cp nginx/realip.prod.conf.example nginx/realip.prod.conf
-# Edit nginx/realip.prod.conf with verified CloudFront origin-facing ranges.
-docker compose -f compose.yaml -f compose.prod.yaml up -d --build
+# Edit nginx/realip.prod.conf with verified CLOUDFRONT_ORIGIN_FACING ranges.
+umask 077 && openssl rand -hex 32 > nginx/origin-verify.prod.secret
+docker compose -p rmbl-dashboard \
+  -f compose.yaml -f compose.prod.yaml -f compose.small.yaml up -d --build
 ```
 
-`compose.prod.yaml` uses the Compose `!override` YAML tag, so Docker Compose v2.24.0
-or newer is required for the production configuration.
+`compose.prod.yaml` uses the Compose `!override` YAML tag, so Docker Compose v2.24.4
+or newer is required for the production configuration. `compose.small.yaml` adds the
+single-worker Gunicorn settings and smaller limits for the temporary `t3.small` host.
 
-The production listener is intentionally plain HTTP on port 80 and must be
-restricted to CloudFront's service-managed security group; TLS is terminated by
-CloudFront and no HTTPS listener is configured in Nginx.
+The production listener is intentionally plain HTTP on port 80 and is restricted to
+the AWS-managed CloudFront origin-facing prefix list
+(`com.amazonaws.global.cloudfront.origin-facing`); TLS is terminated by CloudFront
+and no HTTPS listener is configured in Nginx.
+
+### Temporary Public Deployment
+
+The temporary public dashboard is served at <https://d61651vwuxfnh.cloudfront.net>
+from a dedicated `t3.small` Ubuntu Server 24.04 LTS EC2 instance in `us-west-2`
+(default VPC, public subnet, Elastic IP). CloudFront uses the EC2 public DNS as a
+public custom origin over HTTP port 80, with viewer HTTPS and HTTP-to-HTTPS redirect.
+Releases are versioned git archives under
+`/opt/rmbl/sensor-suite-dashboard/releases/<commit>` and use the `rmbl-dashboard`
+Compose project name. See [DEPLOY.md](./DEPLOY.md) for release and rollback steps and
+known limitations.
 
 ## Configuration
 
@@ -257,7 +279,9 @@ synthetic and are not a substitute for measuring representative production files
 - `styles.css`: Data Hub-style module styling
 - `benchmark_public_workload.py`: repeatable local synthetic benchmark for the public telemetry ranges
 - `compose.yaml`: two-service local Docker Compose stack
-- `compose.prod.yaml`: production port-80 and trusted-proxy override
+- `compose.prod.yaml`: production port-80, trusted-proxy, and origin-verification override
+- `compose.small.yaml`: small-instance resource profile (single Gunicorn worker)
+- `DEPLOY.md`: release, rollback, and operator configuration runbook for the temporary AWS deployment
 - `Dockerfile`: non-root Gunicorn application image
 - `gunicorn.conf.py`: Gunicorn binding, worker, timeout, and logging settings
 - `nginx/`: unprivileged reverse proxy image, allowlist, rate limits, security headers, and client-address configuration

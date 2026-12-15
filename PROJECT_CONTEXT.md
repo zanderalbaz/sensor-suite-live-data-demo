@@ -50,7 +50,7 @@ The current implementation supports two named stations:
   - Polls S3-hosted telemetry files on demand
   - Handles metric definitions, time-range expansion, server-side aggregation, legacy wind rose image generation for local comparison, and default-on in-memory rate limiting (`RMBL_APP_RATE_LIMIT_ENABLED`)
 - `gunicorn.conf.py`
-  - Gunicorn binding, two sync workers, provisional 60-second timeout, graceful shutdown, and stdout/stderr logging
+  - Gunicorn binding, configurable sync workers (two by default, one via `compose.small.yaml`), provisional 60-second timeout, graceful shutdown, and stdout/stderr logging
 - `index.html`
   - Data Hub-style module markup and control layout
 - `app.js`
@@ -62,7 +62,9 @@ The current implementation supports two named stations:
 - `compose.yaml`
   - Two-service local stack: internal `app` (Gunicorn) plus the sole ingress `proxy` (Nginx) published on `127.0.0.1:8080`
 - `compose.prod.yaml`
-  - Production override publishing port `80` and mounting an operator-supplied verified CloudFront trusted-proxy configuration
+  - Production override publishing port `80`, mounting an operator-supplied verified CloudFront real-IP configuration, and mounting `./nginx` read-only for the origin-verification secret
+- `compose.small.yaml`
+  - Small-instance override for a 2 vCPU / 1.9 GiB host: one synchronous Gunicorn worker, longer healthcheck tolerances, and reduced app/proxy limits
 - `nginx/`
   - Unprivileged Nginx image, public route allowlist, shared per-viewer and aggregate `/api/telemetry` rate/concurrency limits, security headers, gzip, and local/production client-address modes
 - `requirements.txt`
@@ -123,7 +125,8 @@ The main operational change in this redesign is that range protection now happen
 - On-request S3 fetching keeps storage simple but can increase latency and operational coupling
 - A buildless frontend is easy to maintain early on, but can become harder to scale as UI complexity grows
 - In-memory rate limiting is lightweight and useful for standalone local use, but production enforcement is shared at the Nginx proxy; the proxy assumes a single origin instance rather than a multi-instance shared store
-- The proxy is intentionally HTTP-only in this phase; TLS termination belongs to the fronting CloudFront distribution, and port 80 must remain restricted to the CloudFront origin-facing security group
+- The proxy is intentionally HTTP-only in this phase; TLS termination belongs to the fronting CloudFront distribution, origin ingress is restricted to the AWS-managed CloudFront origin-facing prefix list, and a shared `X-RMBL-Origin-Verify` header is enforced by Nginx
+- The temporary `t3.small` deployment runs a single Gunicorn worker, so concurrent telemetry requests queue behind one another, and long historical ranges (30/90 days) are expensive to fetch and aggregate in memory
 
 ## Operational Constraints And Assumptions
 
@@ -140,6 +143,7 @@ The main operational change in this redesign is that range protection now happen
   - `RMBL_WINDROSE_RATE_LIMIT`
   - `RMBL_APP_RATE_LIMIT_ENABLED` (default enabled; Compose disables the app limiter because Nginx enforces shared limits)
 - Local and container execution are first-class; the container topology is a hardened two-service Gunicorn plus Nginx stack with local and CloudFront-origin Compose modes
+- Temporary public deployment: dedicated `t3.small` Ubuntu Server 24.04 LTS host in `us-west-2` behind a CloudFront public custom origin at <https://d61651vwuxfnh.cloudfront.net>; see `DEPLOY.md` for releases and rollback
 
 ## Future Directions
 

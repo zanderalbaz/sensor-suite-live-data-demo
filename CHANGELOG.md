@@ -43,6 +43,7 @@ The format is based on Keep a Changelog and the project uses Semantic Versioning
 
 - Updated the README and project context to describe the Data Hub module positioning, query guardrails, wind rose behavior, rate limiting, the two-service container topology, proxy allowlist, client-address modes, and production CloudFront override
 - Documented that the production `!override` Compose configuration requires Docker Compose v2.24.0 or newer
+- Replaced the obsolete shared-host/VPC-origin deployment runbook with the current temporary AWS deployment: dedicated `t3.small` Ubuntu 24.04 host in `us-west-2`, default VPC/public subnet/Elastic IP, CloudFront public custom origin over HTTP port 80, origin-facing prefix-list ingress, `X-RMBL-Origin-Verify` enforcement, production real-IP config, Nginx rate limiting, single-worker small-instance profile, `git archive`/SCP releases under `/opt/rmbl/sensor-suite-dashboard/releases/<commit>`, rollback, and known limitations; corrected the Compose minimum to v2.24.4
 
 ## [0.1.0] - 2026-04-20
 
