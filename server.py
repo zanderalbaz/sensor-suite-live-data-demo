@@ -58,7 +58,6 @@ DEFAULT_ENVIRONMENT = os.getenv("RMBL_ENVIRONMENT", "prod")
 DEFAULT_STATION = os.getenv("RMBL_STATION", "rut241-station-001")
 DEFAULT_HOST = os.getenv("RMBL_HOST", "127.0.0.1")
 DEFAULT_PORT = env_int("RMBL_PORT", env_int("PORT", 8000))
-DEFAULT_POLL_INTERVAL_SECONDS = env_int("RMBL_POLL_INTERVAL_SECONDS", 5 * 60)
 STALE_SOURCE_THRESHOLD_SECONDS = env_int("RMBL_STALE_SOURCE_THRESHOLD_SECONDS", 30 * 60)
 MAX_RANGE_FETCH_DAYS = min(max(env_int("RMBL_MAX_RANGE_FETCH_DAYS", 91), 1), 91)
 RATE_LIMIT_WINDOW_SECONDS = max(env_int("RMBL_RATE_LIMIT_WINDOW_SECONDS", 60), 1)
@@ -1395,7 +1394,6 @@ def build_payload(
             "requested_end_timestamp_utc": iso_timestamp(resolved_end_utc),
             "requested_day_count": len(requested_days),
             "requested_window_duration_seconds": requested_window_duration_seconds,
-            "poll_interval_seconds": DEFAULT_POLL_INTERVAL_SECONDS,
             "range_preset": range_name or "custom",
             "requested_resolution": requested_resolution,
             "minimum_resolution": minimum_resolution,

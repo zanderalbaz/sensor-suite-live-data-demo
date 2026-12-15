@@ -123,13 +123,12 @@ The main operational change in this redesign is that range protection now happen
 
 - The module assumes access to the configured S3 bucket and daily object naming convention
 - Station support is currently tied to the station label mapping maintained in `server.py`
-- Polling cadence is configurable through environment variables, but the app still follows a live-fetch model rather than a cached ingestion pipeline
+- Polling cadence is selected in the browser (`Off`, `1 Minute`, `5 Minutes` default, `15 Minutes`), while the app still follows a live-fetch model rather than a cached ingestion pipeline; automatic refresh suspends for long/custom ranges, pauses on hidden tabs, and honors `429` `Retry-After` cooldowns
 - Environment configuration is intentionally lightweight and currently centered on:
   - `RMBL_HOST`
   - `RMBL_PORT`
   - `RMBL_ENVIRONMENT`
   - `RMBL_STATION`
-  - `RMBL_POLL_INTERVAL_SECONDS`
   - `RMBL_RATE_LIMIT_WINDOW_SECONDS`
   - `RMBL_TELEMETRY_RATE_LIMIT`
   - `RMBL_WINDROSE_RATE_LIMIT`

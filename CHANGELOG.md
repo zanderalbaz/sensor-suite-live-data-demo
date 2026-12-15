@@ -11,6 +11,9 @@ The format is based on Keep a Changelog and the project uses Semantic Versioning
 - Added a Data Hub-style module shell with RMBL topbar navigation and explicit Weather / Full Suite views
 - Added a weather-summary wind rose panel powered by the existing `/api/windrose` endpoint
 - Added in-memory rate limiting for `/api/telemetry` and `/api/windrose`, including `429` responses with `Retry-After`
+- Added a frontend refresh interval selector (`Off`, `1 Minute`, `5 Minutes` default, `15 Minutes`) with `localStorage` persistence, a manual `Refresh` button, and a next-poll countdown indicator
+- Added range-aware automatic refresh suspension, tab-visibility pause/resume behavior, and client-side `429`/`Retry-After` cooldown handling
+- Added a deterministic Node test harness (`check-polling.cjs`) covering timers, debounce, stale-response suppression, aborts, rate limits, visibility, and range suspension
 
 ### Changed
 
@@ -22,7 +25,7 @@ The format is based on Keep a Changelog and the project uses Semantic Versioning
 - Moved chart-resolution control to the server so longer ranges are aggregated before rows are returned to the browser
 - Enforced minimum chart resolutions by range: raw for `6h` and `24h`, `5m` for `72h`, `15m` for `7d`, `1h` for `30d`, and `3h` for `90 Days`
 - Extended telemetry metadata to report requested versus applied resolution and raw versus returned row counts
-- Simplified the control surface by removing environment and polling controls and locking the module to in-place `prod` updates every 5 minutes
+- Simplified the control surface by removing environment controls and locking the module to in-place `prod` updates with a 5-minute default frontend refresh cadence
 - Replaced visible custom datetime inputs with a compact date-only custom range disclosure
 - Converted Weather and Full Suite navigation to tab-aware interactions and added per-tab jump-to-graph selectors
 - Changed wind direction charts to use compass-point axis labels instead of raw degree ticks

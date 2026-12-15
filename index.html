@@ -10,9 +10,9 @@
       href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Jost:wght@400;500;600;700&display=swap"
       rel="stylesheet"
     />
-    <link rel="stylesheet" href="styles.css?v=20261214a" />
+    <link rel="stylesheet" href="styles.css?v=20261214b" />
     <script src="https://cdn.plot.ly/plotly-2.35.2.min.js" defer></script>
-    <script src="app.js?v=20261214a" defer></script>
+    <script src="app.js?v=20261214b" defer></script>
   </head>
   <body>
     <header id="topbar">
@@ -139,6 +139,16 @@
             <select id="utc-offset-input" name="utcOffset"></select>
           </label>
 
+          <label>
+            Refresh Interval
+            <select id="poll-interval-input" name="pollInterval">
+              <option value="off">Off</option>
+              <option value="1m">1 Minute</option>
+              <option value="5m" selected>5 Minutes</option>
+              <option value="15m">15 Minutes</option>
+            </select>
+          </label>
+
           <div id="custom-range-shell" class="custom-range-shell is-hidden">
             <details id="custom-range-disclosure" class="custom-range-disclosure">
               <summary>
@@ -159,14 +169,16 @@
           </div>
 
           <div class="control-actions">
+            <button type="button" id="manual-refresh-button" class="action-button">Refresh</button>
             <button type="submit" class="action-button is-primary">Apply</button>
           </div>
         </form>
 
         <div class="control-note">
-          The page updates in place every 5 minutes and on filter changes. The server fetches daily UTC telemetry files
-          and enforces minimum chart resolutions for longer windows before rows are sent to the browser. Custom ranges
-          are limited to 30 local calendar days, inclusive.
+          The page updates on your selected refresh interval (default 5 minutes) and on filter changes. Automatic
+          refresh pauses for 30-day, 90-day, and custom ranges and while this tab is hidden; use Refresh for an immediate
+          manual update. The server fetches daily UTC telemetry files and enforces minimum chart resolutions for longer
+          windows before rows are sent to the browser. Custom ranges are limited to 30 local calendar days, inclusive.
         </div>
         <div id="resolution-guidance" class="resolution-guidance"></div>
       </section>

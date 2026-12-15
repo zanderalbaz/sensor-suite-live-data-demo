@@ -455,7 +455,6 @@ class ContractAndWindroseTests(FlaskAppTestCase):
             "requested_end_timestamp_utc",
             "requested_day_count",
             "requested_window_duration_seconds",
-            "poll_interval_seconds",
             "range_preset",
             "requested_resolution",
             "minimum_resolution",
@@ -466,6 +465,7 @@ class ContractAndWindroseTests(FlaskAppTestCase):
             "warnings",
         }
         self.assertTrue(expected_metadata_keys.issubset(metadata))
+        self.assertNotIn("poll_interval_seconds", metadata)
         self.assertTrue(metadata["generated_at_utc"].endswith("Z"))
         self.assertEqual(metadata["environment"], "prod")
         self.assertEqual(metadata["station"], STATION_001)
@@ -477,7 +477,6 @@ class ContractAndWindroseTests(FlaskAppTestCase):
             "returned_row_count",
             "requested_day_count",
             "requested_window_duration_seconds",
-            "poll_interval_seconds",
         ):
             self.assertIsInstance(metadata[key], int)
             self.assertNotIsInstance(metadata[key], bool)

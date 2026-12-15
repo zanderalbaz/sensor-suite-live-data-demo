@@ -71,7 +71,23 @@ function offsetAt(date, zone) {
 }
 const DEFAULT_RANGE_PRESET = "24h";
 const DEFAULT_RESOLUTION = "raw";
-const DEFAULT_POLL_INTERVAL_MS = 5 * 60 * 1000;
+const DEFAULT_POLL_INTERVAL_KEY = "5m";
+const POLL_INTERVAL_OPTIONS = {
+  off: { label: "Off", ms: 0 },
+  "1m": { label: "1 minute", ms: 60 * 1000 },
+  "5m": { label: "5 minutes", ms: 5 * 60 * 1000 },
+  "15m": { label: "15 minutes", ms: 15 * 60 * 1000 },
+};
+const POLL_INTERVAL_STORAGE_KEY = "rmbl.pollInterval";
+const AUTO_REFRESH_RANGE_PRESETS = new Set(["6h", "24h", "72h", "7d"]);
+const RANGE_REFRESH_SUSPENSION_LABELS = {
+  "30d": "30 Days",
+  "90d": "90 Days",
+  custom: "Custom Range",
+};
+const FILTER_CHANGE_DEBOUNCE_MS = 250;
+const DEFAULT_RATE_LIMIT_RETRY_SECONDS = 60;
+const MAX_RATE_LIMIT_RETRY_SECONDS = 300;
 const MONTH_LABELS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 const RANGE_PRESET_DURATIONS_MS = {
   "6h": 6 * 60 * 60 * 1000,
@@ -158,6 +174,13 @@ const state = {
   countdownId: null,
   nextRefreshAt: null,
   requestInFlight: false,
+  activeTelemetryRequest: null,
+  telemetryRequestSequence: 0,
+  filterLoadTimerId: null,
+  windRoseRequest: null,
+  windRoseRequestSequence: 0,
+  rateLimitedUntil: 0,
+  tabHidden: false,
   windRoseUrl: null,
   activeTab: "weather",
   controls: {
@@ -167,6 +190,7 @@ const state = {
     customStartUtc: "",
     customEndUtc: "",
     utcOffset: DEFAULT_UTC_OFFSET,
+    pollInterval: DEFAULT_POLL_INTERVAL_KEY,
   },
 };
 
@@ -181,6 +205,8 @@ const elements = {
   customRangeDisclosure: document.getElementById("custom-range-disclosure"),
   customRangeSummary: document.getElementById("custom-range-summary"),
   utcOffsetInput: document.getElementById("utc-offset-input"),
+  pollIntervalInput: document.getElementById("poll-interval-input"),
+  manualRefreshButton: document.getElementById("manual-refresh-button"),
   tabButtons: [...document.querySelectorAll("[data-tab-target]")],
   tabNavLinks: [...document.querySelectorAll("[data-tab-nav]")],
   weatherJumpInput: document.getElementById("weather-jump-input"),
@@ -1144,6 +1170,9 @@ function syncControlsFromInputs() {
   state.controls.rangePreset = hasRangeControls ? elements.rangePresetInput.value || DEFAULT_RANGE_PRESET : DEFAULT_RANGE_PRESET;
   state.controls.chartAverage = elements.chartAverageInput?.value || DEFAULT_RESOLUTION;
   state.controls.utcOffset = hasUtcOffsetControl ? elements.utcOffsetInput.value || DEFAULT_UTC_OFFSET : DEFAULT_UTC_OFFSET;
+  if (elements.pollIntervalInput) {
+    state.controls.pollInterval = normalizePollIntervalValue(elements.pollIntervalInput.value);
+  }
 }
 
 function scrollToPanel(panelId) {
@@ -1173,6 +1202,8 @@ function setActiveTab(tab, syncHistory = true, shouldScroll = false) {
     renderCharts(state.payload, tab);
     if (tab === "weather") {
       renderWindRose();
+    } else {
+      abortWindRoseRequest();
     }
   }
 
@@ -1223,21 +1254,318 @@ function syncInputsFromQueryString() {
   setActiveTab(VALID_TABS.has(tab) ? tab : "weather", false, false);
 }
 
-function schedulePolling() {
-  clearTimeout(state.timerId);
-  clearInterval(state.countdownId);
+function normalizePollIntervalValue(value) {
+  return typeof value === "string" && Object.prototype.hasOwnProperty.call(POLL_INTERVAL_OPTIONS, value)
+    ? value
+    : DEFAULT_POLL_INTERVAL_KEY;
+}
 
-  state.nextRefreshAt = Date.now() + DEFAULT_POLL_INTERVAL_MS;
-  elements.nextRefresh.textContent = `${Math.round(DEFAULT_POLL_INTERVAL_MS / 1000)}s`;
+function selectedPollIntervalMs() {
+  return POLL_INTERVAL_OPTIONS[normalizePollIntervalValue(state.controls.pollInterval)].ms;
+}
 
-  state.countdownId = window.setInterval(() => {
+function loadStoredPollInterval() {
+  try {
+    return normalizePollIntervalValue(window.localStorage?.getItem(POLL_INTERVAL_STORAGE_KEY));
+  } catch (error) {
+    return DEFAULT_POLL_INTERVAL_KEY;
+  }
+}
+
+function persistPollInterval(value) {
+  try {
+    window.localStorage?.setItem(POLL_INTERVAL_STORAGE_KEY, value);
+  } catch (error) {
+    // Disabled storage or private browsing should not break refresh controls.
+  }
+}
+
+function initializePollIntervalControl() {
+  state.controls.pollInterval = loadStoredPollInterval();
+  if (elements.pollIntervalInput) {
+    elements.pollIntervalInput.value = state.controls.pollInterval;
+  }
+}
+
+function automaticRefreshSuspensionReason() {
+  const preset = state.controls.rangePreset;
+  if (AUTO_REFRESH_RANGE_PRESETS.has(preset)) {
+    return "";
+  }
+  return RANGE_REFRESH_SUSPENSION_LABELS[preset] || "Current Range";
+}
+
+function isDocumentHidden() {
+  return Boolean(document.hidden || document.visibilityState === "hidden");
+}
+
+function rateLimitRemainingMs() {
+  const remainingMs = state.rateLimitedUntil - Date.now();
+  if (remainingMs <= 0) {
+    state.rateLimitedUntil = 0;
+    return 0;
+  }
+  return remainingMs;
+}
+
+function clampRetryAfterSeconds(seconds) {
+  if (!Number.isFinite(seconds)) {
+    return DEFAULT_RATE_LIMIT_RETRY_SECONDS;
+  }
+  return Math.min(Math.max(Math.ceil(seconds), 1), MAX_RATE_LIMIT_RETRY_SECONDS);
+}
+
+function parseRetryAfterSeconds(value) {
+  if (value === null || value === undefined) {
+    return DEFAULT_RATE_LIMIT_RETRY_SECONDS;
+  }
+  const trimmed = String(value).trim();
+  if (!trimmed) {
+    return DEFAULT_RATE_LIMIT_RETRY_SECONDS;
+  }
+  if (/^\d+$/.test(trimmed)) {
+    const numericSeconds = Number.parseInt(trimmed, 10);
+    return numericSeconds > 0 ? clampRetryAfterSeconds(numericSeconds) : DEFAULT_RATE_LIMIT_RETRY_SECONDS;
+  }
+  if (!/[A-Za-z]{3}/.test(trimmed)) {
+    return DEFAULT_RATE_LIMIT_RETRY_SECONDS;
+  }
+  const retryAtMs = Date.parse(trimmed);
+  if (Number.isNaN(retryAtMs)) {
+    return DEFAULT_RATE_LIMIT_RETRY_SECONDS;
+  }
+  const seconds = Math.ceil((retryAtMs - Date.now()) / 1000);
+  return clampRetryAfterSeconds(seconds > 0 ? seconds : 1);
+}
+
+function rateLimitMessage(seconds) {
+  const boundedSeconds = clampRetryAfterSeconds(seconds);
+  return `Rate limit reached. Automatic refresh is paused for ${boundedSeconds} second${boundedSeconds === 1 ? "" : "s"} while the API cooldown expires.`;
+}
+
+function reportRateLimit(seconds) {
+  const boundedSeconds = clampRetryAfterSeconds(seconds);
+  state.rateLimitedUntil = Date.now() + boundedSeconds * 1000;
+  setConnectionStatus("is-warning", "Rate limited");
+  updateStatusBar([{ level: "is-warning", text: rateLimitMessage(boundedSeconds) }]);
+  renderNextPollIndicator();
+  return boundedSeconds;
+}
+
+function telemetrySelectionKey() {
+  return JSON.stringify({
+    station: state.controls.station,
+    rangePreset: state.controls.rangePreset,
+    chartAverage: state.controls.chartAverage,
+    customStartUtc: state.controls.customStartUtc,
+    customEndUtc: state.controls.customEndUtc,
+    utcOffset: state.controls.utcOffset,
+  });
+}
+
+function isCurrentTelemetryRequest(request) {
+  return state.activeTelemetryRequest === request;
+}
+
+function isAbortError(error, signal) {
+  return Boolean(signal?.aborted || error?.name === "AbortError");
+}
+
+function abortActiveTelemetryRequest() {
+  const request = state.activeTelemetryRequest;
+  if (!request) {
+    state.requestInFlight = false;
+    updateManualRefreshButtonState();
+    return;
+  }
+  state.activeTelemetryRequest = null;
+  state.requestInFlight = false;
+  try {
+    request.controller?.abort();
+  } catch (error) {
+    // Ignore abort failures from synthetic or already-completed requests.
+  }
+  updateManualRefreshButtonState();
+}
+
+function startTelemetryRequest(selectionKey) {
+  const controller = typeof AbortController === "function" ? new AbortController() : null;
+  const request = {
+    id: ++state.telemetryRequestSequence,
+    controller,
+    selectionKey,
+  };
+  state.activeTelemetryRequest = request;
+  state.requestInFlight = true;
+  updateManualRefreshButtonState();
+  return request;
+}
+
+function clearPendingFilterLoad() {
+  if (state.filterLoadTimerId !== null) {
+    window.clearTimeout(state.filterLoadTimerId);
+    state.filterLoadTimerId = null;
+  }
+}
+
+function clearPollingTimers() {
+  if (state.timerId !== null) {
+    window.clearTimeout(state.timerId);
+    state.timerId = null;
+  }
+  if (state.countdownId !== null) {
+    window.clearInterval(state.countdownId);
+    state.countdownId = null;
+  }
+}
+
+function updateManualRefreshButtonState() {
+  if (elements.manualRefreshButton) {
+    elements.manualRefreshButton.disabled = state.requestInFlight;
+  }
+}
+
+function renderNextPollIndicator() {
+  updateManualRefreshButtonState();
+  if (!elements.nextRefresh) {
+    return;
+  }
+  const intervalMs = selectedPollIntervalMs();
+  if (intervalMs <= 0) {
+    elements.nextRefresh.textContent = "Off";
+    return;
+  }
+  const suspensionReason = automaticRefreshSuspensionReason();
+  if (suspensionReason) {
+    elements.nextRefresh.textContent = `Suspended (${suspensionReason})`;
+    return;
+  }
+  if (isDocumentHidden()) {
+    elements.nextRefresh.textContent = "Paused (tab hidden)";
+    return;
+  }
+  const remainingLimitMs = rateLimitRemainingMs();
+  if (remainingLimitMs > 0) {
+    elements.nextRefresh.textContent = `Rate limited (${Math.ceil(remainingLimitMs / 1000)}s)`;
+    return;
+  }
+  if (state.requestInFlight || state.filterLoadTimerId !== null) {
+    elements.nextRefresh.textContent = "Refreshing...";
+    return;
+  }
+  if (state.nextRefreshAt !== null) {
     const remainingMs = Math.max(state.nextRefreshAt - Date.now(), 0);
     elements.nextRefresh.textContent = `${Math.ceil(remainingMs / 1000)}s`;
-  }, 1000);
+    return;
+  }
+  elements.nextRefresh.textContent = "--";
+}
 
-  state.timerId = window.setTimeout(() => {
-    loadTelemetry({ preserveMessages: true });
-  }, DEFAULT_POLL_INTERVAL_MS);
+function schedulePollingTimer(delayMs) {
+  clearPollingTimers();
+  state.countdownId = window.setInterval(renderNextPollIndicator, 1000);
+  state.timerId = window.setTimeout(handlePollTimer, Math.max(delayMs, 0));
+  renderNextPollIndicator();
+}
+
+function handlePollTimer() {
+  state.timerId = null;
+  if (state.countdownId !== null) {
+    window.clearInterval(state.countdownId);
+    state.countdownId = null;
+  }
+  state.nextRefreshAt = null;
+
+  if (state.requestInFlight || state.filterLoadTimerId !== null || isDocumentHidden()
+    || selectedPollIntervalMs() <= 0 || automaticRefreshSuspensionReason()) {
+    if (!state.requestInFlight && state.filterLoadTimerId === null) {
+      scheduleNextPoll();
+    } else {
+      renderNextPollIndicator();
+    }
+    return;
+  }
+
+  if (rateLimitRemainingMs() > 0) {
+    scheduleNextPoll();
+    return;
+  }
+
+  loadTelemetry({ preserveMessages: true, source: "poll" });
+}
+
+function scheduleNextPoll() {
+  clearPollingTimers();
+  state.nextRefreshAt = null;
+  const intervalMs = selectedPollIntervalMs();
+  if (intervalMs <= 0 || automaticRefreshSuspensionReason()) {
+    renderNextPollIndicator();
+    return;
+  }
+  if (state.requestInFlight || state.filterLoadTimerId !== null) {
+    renderNextPollIndicator();
+    return;
+  }
+  const cooldownMs = rateLimitRemainingMs();
+  const delayMs = Math.max(intervalMs, cooldownMs);
+  state.nextRefreshAt = Date.now() + delayMs;
+  if (isDocumentHidden()) {
+    renderNextPollIndicator();
+    return;
+  }
+  schedulePollingTimer(delayMs);
+}
+
+function resumePollingAfterVisibilityChange() {
+  if (selectedPollIntervalMs() <= 0 || automaticRefreshSuspensionReason()) {
+    state.nextRefreshAt = null;
+    renderNextPollIndicator();
+    return;
+  }
+  if (state.requestInFlight || state.filterLoadTimerId !== null) {
+    renderNextPollIndicator();
+    return;
+  }
+  if (rateLimitRemainingMs() > 0 || state.nextRefreshAt === null) {
+    scheduleNextPoll();
+    return;
+  }
+  const now = Date.now();
+  if (now >= state.nextRefreshAt) {
+    state.nextRefreshAt = null;
+    loadTelemetry({ preserveMessages: true, source: "poll" });
+    return;
+  }
+  schedulePollingTimer(state.nextRefreshAt - now);
+}
+
+function handleVisibilityChange() {
+  const hidden = isDocumentHidden();
+  const wasHidden = state.tabHidden;
+  state.tabHidden = hidden;
+  if (hidden) {
+    clearPollingTimers();
+    renderNextPollIndicator();
+    return;
+  }
+  if (wasHidden) {
+    resumePollingAfterVisibilityChange();
+    return;
+  }
+  renderNextPollIndicator();
+}
+
+function scheduleFilterLoad() {
+  clearPendingFilterLoad();
+  abortActiveTelemetryRequest();
+  invalidateWindRoseSelection();
+  clearPollingTimers();
+  state.nextRefreshAt = null;
+  state.filterLoadTimerId = window.setTimeout(() => {
+    state.filterLoadTimerId = null;
+    loadTelemetry({ preserveMessages: true, source: "filter", replaceActive: true });
+  }, FILTER_CHANGE_DEBOUNCE_MS);
+  renderNextPollIndicator();
 }
 
 function clearWindRoseObjectUrl() {
@@ -1247,61 +1575,179 @@ function clearWindRoseObjectUrl() {
   }
 }
 
+function abortWindRoseRequest() {
+  const request = state.windRoseRequest;
+  if (!request) {
+    return;
+  }
+  state.windRoseRequest = null;
+  try {
+    request.controller?.abort();
+  } catch (error) {
+    // Ignore abort failures from synthetic or already-completed requests.
+  }
+}
+
+function invalidateWindRoseSelection() {
+  abortWindRoseRequest();
+  clearWindRoseObjectUrl();
+  elements.weatherWindRoseImage.classList.add("is-hidden");
+  elements.weatherWindRoseEmpty.textContent = state.activeTab === "weather" ? "Loading wind rose." : "";
+}
+
+function windRoseSelectionKey() {
+  const metadata = state.payload?.metadata || {};
+  return JSON.stringify({
+    station: state.controls.station,
+    payloadStation: metadata.station || "",
+    rangePreset: state.controls.rangePreset,
+    customStartUtc: state.controls.customStartUtc,
+    customEndUtc: state.controls.customEndUtc,
+    requestedStart: metadata.requested_start_timestamp_utc || "",
+    requestedEnd: metadata.requested_end_timestamp_utc || "",
+    appliedResolution: metadata.applied_resolution || "",
+  });
+}
+
+function isCurrentWindRoseRequest(request) {
+  return state.windRoseRequest === request;
+}
+
 async function renderWindRose() {
-  if (state.activeTab !== "weather") {
+  if (state.activeTab !== "weather" || !state.payload) {
     return;
   }
 
-  clearWindRoseObjectUrl();
-  elements.weatherWindRoseImage.classList.add("is-hidden");
-  elements.weatherWindRoseEmpty.textContent = "Loading wind rose.";
+  invalidateWindRoseSelection();
+  const selectionKey = windRoseSelectionKey();
+  const controller = typeof AbortController === "function" ? new AbortController() : null;
+  const request = {
+    id: ++state.windRoseRequestSequence,
+    controller,
+    selectionKey,
+  };
+  state.windRoseRequest = request;
 
   try {
-    const response = await fetch(windRoseUrl(), { cache: "no-store" });
+    const response = await fetch(windRoseUrl(), { cache: "no-store", signal: controller?.signal });
+    if (!isCurrentWindRoseRequest(request) || state.activeTab !== "weather" || selectionKey !== windRoseSelectionKey()) {
+      return;
+    }
+    if (response.status === 429) {
+      const retryAfterSeconds = parseRetryAfterSeconds(response.headers?.get?.("Retry-After"));
+      reportRateLimit(retryAfterSeconds);
+      elements.weatherWindRoseEmpty.textContent = "Wind rose rate limit reached. It will reload after the cooldown.";
+      return;
+    }
     if (!response.ok) {
       let errorMessage = "Wind rose request failed.";
       try {
         const payload = await response.json();
+        if (!isCurrentWindRoseRequest(request) || state.activeTab !== "weather") {
+          return;
+        }
         errorMessage = payload.error || errorMessage;
       } catch (error) {
+        if (!isCurrentWindRoseRequest(request) || isAbortError(error, controller?.signal) || state.activeTab !== "weather") {
+          return;
+        }
         errorMessage = response.statusText || errorMessage;
       }
       throw new Error(errorMessage);
     }
 
     const blob = await response.blob();
+    if (!isCurrentWindRoseRequest(request) || state.activeTab !== "weather" || selectionKey !== windRoseSelectionKey()) {
+      return;
+    }
     state.windRoseUrl = URL.createObjectURL(blob);
     elements.weatherWindRoseImage.src = state.windRoseUrl;
     elements.weatherWindRoseImage.classList.remove("is-hidden");
     elements.weatherWindRoseEmpty.textContent = "";
   } catch (error) {
+    if (!isCurrentWindRoseRequest(request) || isAbortError(error, controller?.signal) || state.activeTab !== "weather") {
+      return;
+    }
+    elements.weatherWindRoseImage.classList.add("is-hidden");
     elements.weatherWindRoseEmpty.textContent = error.message || "Wind rose unavailable for the current selection.";
+  } finally {
+    if (isCurrentWindRoseRequest(request)) {
+      state.windRoseRequest = null;
+    }
   }
 }
 
-async function loadTelemetry({ preserveMessages = false } = {}) {
-  if (state.requestInFlight) {
-    return;
+async function loadTelemetry({ preserveMessages = false, source = "manual", replaceActive = false } = {}) {
+  const selectionKey = telemetrySelectionKey();
+  if (state.activeTelemetryRequest) {
+    if (!replaceActive || state.activeTelemetryRequest.selectionKey === selectionKey) {
+      return false;
+    }
+    abortActiveTelemetryRequest();
   }
 
   const customValidationError = customRangeValidationMessage();
   if (customValidationError) {
+    clearPendingFilterLoad();
+    clearPollingTimers();
+    state.nextRefreshAt = null;
     setConnectionStatus("is-error", "Error");
     updateStatusBar([{ level: "is-error", text: customValidationError }]);
-    return;
+    renderNextPollIndicator();
+    return false;
   }
 
-  state.requestInFlight = true;
+  const cooldownMs = rateLimitRemainingMs();
+  if (cooldownMs > 0) {
+    clearPendingFilterLoad();
+    clearPollingTimers();
+    state.nextRefreshAt = null;
+    const remainingSeconds = Math.ceil(cooldownMs / 1000);
+    setConnectionStatus("is-warning", "Rate limited");
+    updateStatusBar([{
+      level: "is-warning",
+      text: `Rate limit cooldown is still active for ${remainingSeconds} more second${remainingSeconds === 1 ? "" : "s"}. Please wait before retrying.`,
+    }]);
+    scheduleNextPoll();
+    renderNextPollIndicator();
+    return false;
+  }
+
+  clearPendingFilterLoad();
+  clearPollingTimers();
+  state.nextRefreshAt = null;
+  const request = startTelemetryRequest(selectionKey);
   if (!preserveMessages) {
     updateStatusBar([]);
   }
+  renderNextPollIndicator();
 
   try {
     const url = apiUrl();
-    const response = await fetch(url, { cache: "no-store" });
-    const payload = await response.json();
+    const response = await fetch(url, { cache: "no-store", signal: request.controller?.signal });
+    if (!isCurrentTelemetryRequest(request)) {
+      return false;
+    }
+    if (response.status === 429) {
+      const retryAfterSeconds = parseRetryAfterSeconds(response.headers?.get?.("Retry-After"));
+      reportRateLimit(retryAfterSeconds);
+      return false;
+    }
+
+    let payload;
+    try {
+      payload = await response.json();
+    } catch (error) {
+      if (!isCurrentTelemetryRequest(request) || isAbortError(error, request.controller?.signal)) {
+        return false;
+      }
+      throw new Error("Telemetry response could not be read.");
+    }
+    if (!isCurrentTelemetryRequest(request)) {
+      return false;
+    }
     if (!response.ok) {
-      throw new Error(payload.error || "Telemetry request failed");
+      throw new Error(payload?.error || "Telemetry request failed");
     }
 
     updateStationOptions(payload);
@@ -1322,14 +1768,24 @@ async function loadTelemetry({ preserveMessages = false } = {}) {
     if (state.activeTab === "weather") {
       await renderWindRose();
     }
+    return true;
   } catch (error) {
+    if (!isCurrentTelemetryRequest(request) || isAbortError(error, request.controller?.signal)) {
+      return false;
+    }
     setConnectionStatus("is-error", "Error");
     updateStatusBar([{ level: "is-error", text: error.message || "Unknown error while loading telemetry." }]);
+    abortWindRoseRequest();
     elements.weatherWindRoseImage.classList.add("is-hidden");
     elements.weatherWindRoseEmpty.textContent = "Wind rose unavailable while telemetry is failing.";
+    return false;
   } finally {
-    state.requestInFlight = false;
-    schedulePolling();
+    if (isCurrentTelemetryRequest(request)) {
+      state.activeTelemetryRequest = null;
+      state.requestInFlight = false;
+      updateManualRefreshButtonState();
+      scheduleNextPoll();
+    }
   }
 }
 
@@ -1353,10 +1809,11 @@ function handleJumpSelection(event) {
 function initializeEvents() {
   elements.form.addEventListener("submit", (event) => {
     event.preventDefault();
+    clearPendingFilterLoad();
     syncControlsFromInputs();
     applyResolutionGuardrailFromInputs();
     updateQueryString();
-    loadTelemetry();
+    loadTelemetry({ source: "apply", replaceActive: true });
   });
 
   if (hasRangeControls) {
@@ -1370,28 +1827,28 @@ function initializeEvents() {
       syncRangeInputsFromState();
       applyResolutionGuardrailFromInputs();
       updateQueryString();
-      loadTelemetry({ preserveMessages: true });
+      scheduleFilterLoad();
     });
 
     elements.rangeStartInput.addEventListener("change", () => {
       syncCustomRangeFromInputs();
       applyResolutionGuardrailFromInputs();
       updateQueryString();
-      loadTelemetry({ preserveMessages: true });
+      scheduleFilterLoad();
     });
 
     elements.rangeEndInput.addEventListener("change", () => {
       syncCustomRangeFromInputs();
       applyResolutionGuardrailFromInputs();
       updateQueryString();
-      loadTelemetry({ preserveMessages: true });
+      scheduleFilterLoad();
     });
   }
 
   elements.stationInput.addEventListener("change", () => {
     syncControlsFromInputs();
     updateQueryString();
-    loadTelemetry({ preserveMessages: true });
+    scheduleFilterLoad();
   });
 
   if (hasUtcOffsetControl) {
@@ -1399,7 +1856,8 @@ function initializeEvents() {
       syncControlsFromInputs();
       if (state.controls.rangePreset === "custom") {
         applyResolutionGuardrailFromInputs();
-        loadTelemetry();
+        updateQueryString();
+        scheduleFilterLoad();
         return;
       }
       syncRangeInputsFromState();
@@ -1416,9 +1874,41 @@ function initializeEvents() {
       syncControlsFromInputs();
       applyResolutionGuardrailFromInputs();
       updateQueryString();
-      loadTelemetry({ preserveMessages: true });
+      scheduleFilterLoad();
     });
   }
+
+  if (elements.pollIntervalInput) {
+    elements.pollIntervalInput.addEventListener("change", () => {
+      const value = normalizePollIntervalValue(elements.pollIntervalInput.value);
+      elements.pollIntervalInput.value = value;
+      state.controls.pollInterval = value;
+      persistPollInterval(value);
+      clearPollingTimers();
+      state.nextRefreshAt = null;
+      renderNextPollIndicator();
+      if (!state.requestInFlight && state.filterLoadTimerId === null) {
+        scheduleNextPoll();
+      }
+    });
+  }
+
+  if (elements.manualRefreshButton) {
+    elements.manualRefreshButton.addEventListener("click", () => {
+      if (state.requestInFlight) {
+        return;
+      }
+      clearPendingFilterLoad();
+      syncControlsFromInputs();
+      if (state.controls.rangePreset === "custom") {
+        syncCustomRangeFromInputs();
+      }
+      updateQueryString();
+      loadTelemetry({ preserveMessages: true, source: "manual" });
+    });
+  }
+
+  document.addEventListener("visibilitychange", handleVisibilityChange);
 
   elements.tabButtons.forEach((button) => {
     button.addEventListener("click", () => {
@@ -1446,9 +1936,12 @@ function initializeEvents() {
 }
 
 function initialize() {
+  state.tabHidden = isDocumentHidden();
   populateUtcOffsetOptions();
+  initializePollIntervalControl();
   syncInputsFromQueryString();
   initializeEvents();
+  renderNextPollIndicator();
   loadTelemetry();
 }
 

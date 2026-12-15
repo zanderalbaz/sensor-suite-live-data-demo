@@ -28,7 +28,9 @@ https://github.com/zanderalbaz/sensor-suite-live-data-demo
 - Server-enforced chart-resolution guardrails for large windows
 - Strict API query validation with `America/Denver` (or explicit fixed-offset) timezone handling
 - Bounded concurrent S3 retrieval with per-object and per-request deadlines
-- In-memory rate limiting for `/api/telemetry` and `/api/windrose`
+- In-memory rate limiting for `/api/telemetry` and `/api/windrose`, with client-side `Retry-After` cooldowns
+- Configurable frontend refresh interval (`Off`, `1 Minute`, `5 Minutes` default, `15 Minutes`), manual refresh, and next-poll countdown
+- Automatic refresh pauses while the tab is hidden, resumes with a catch-up refresh when due, and is suspended for `30 Days`, `90 Days`, and `Custom Range` selections
 - Local timezone selector for local time viewing
 - Time-range presets through 90 days plus custom start/end filtering through 30 local calendar days
 - Historical windows pull the matching daily objects using the pattern
@@ -74,7 +76,6 @@ The app supports these environment variables:
 - `RMBL_PORT`
 - `RMBL_ENVIRONMENT`
 - `RMBL_STATION`
-- `RMBL_POLL_INTERVAL_SECONDS`
 - `RMBL_STALE_SOURCE_THRESHOLD_SECONDS` (default `1800`)
 - `RMBL_MAX_RANGE_FETCH_DAYS` (default and hard maximum `91` UTC file dates; environment overrides cannot raise this ceiling, and custom ranges remain capped at 30 local calendar days)
 - `RMBL_RATE_LIMIT_WINDOW_SECONDS`
@@ -124,6 +125,23 @@ Two same-origin API endpoints are protected by lightweight in-memory rate limiti
 - `/api/windrose`: stricter expensive-query limit
 
 When the limit is exceeded the server returns `429` plus `Retry-After`.
+
+## Refresh Behavior
+
+- The browser refresh interval is selectable between `Off`, `1 Minute`, `5 Minutes` (default), and
+  `15 Minutes`, persisted in `localStorage` as `rmbl.pollInterval`.
+- A single scheduled timer drives automatic polling; the next request is scheduled only after the
+  current request finishes, so requests never overlap.
+- The manual `Refresh` button is disabled while a request is in flight and still works when automatic
+  refresh is off or suspended.
+- Filter changes are debounced by 250 ms, and stale in-flight telemetry or wind-rose responses are
+  aborted or ignored so the latest selection wins.
+- Automatic refresh is suspended for `30 Days`, `90 Days`, and `Custom Range` selections and pauses
+  while the browser tab is hidden. Returning to the tab restores the remaining countdown or performs
+  one catch-up refresh if the due time has passed.
+- A `429` response pauses automatic refresh for the honored `Retry-After` duration (default `60`
+  seconds when the header is absent, capped at `300` seconds) and blocks manual retries until the
+  cooldown expires.
 
 ## Data Behavior
 
