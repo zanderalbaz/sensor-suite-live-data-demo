@@ -193,6 +193,7 @@ const state = {
   telemetryRequestSequence: 0,
   filterLoadTimerId: null,
   rateLimitedUntil: 0,
+  lastTelemetryFailed: false,
   tabHidden: false,
   activeTab: "weather",
   controls: {
@@ -239,6 +240,8 @@ const elements = {
   stationName: document.getElementById("station-name"),
   moduleState: document.getElementById("module-state"),
   appliedResolution: document.getElementById("applied-resolution"),
+  downloadCsvLink: document.getElementById("download-csv-link"),
+  downloadCsvStatus: document.getElementById("download-csv-status"),
   weatherShortwaveChart: document.getElementById("weather-shortwave-chart"),
   weatherAtmosphereChart: document.getElementById("weather-atmosphere-chart"),
   weatherPressureChart: document.getElementById("weather-pressure-chart"),
@@ -372,6 +375,274 @@ function formatTimestamp(value) {
   const minute = String(date.getUTCMinutes()).padStart(2, "0");
   const second = String(date.getUTCSeconds()).padStart(2, "0");
   return `${month} ${day}, ${year}, ${hour}:${minute}:${second} ${utcOffsetLabel(offsetAt(new Date(value), state.controls.utcOffset))}`;
+}
+
+const CSV_MISSING_NUMBER = -9999;
+const CSV_BASE_HEADERS = [
+  "Station ID",
+  "Station Name",
+  "Event Timestamp (UTC)",
+  "Ingest Timestamp (UTC)",
+];
+
+function isPlainCsvNumberText(text) {
+  return /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(text);
+}
+
+function neutralizeCsvFormula(text) {
+  return /^[\t\r]|^\s*[=+\-@]/.test(text) ? `'${text}` : text;
+}
+
+function escapeCsvField(value, protectFormula = false) {
+  let text = value === null || value === undefined ? "" : String(value);
+  if (protectFormula) {
+    text = neutralizeCsvFormula(text);
+  }
+  if (/[",\r\n]/.test(text)) {
+    return `"${text.replace(/"/g, '""')}"`;
+  }
+  return text;
+}
+
+function formatCsvMetricCell(value) {
+  if (value === null || value === undefined || value === "") {
+    return "";
+  }
+  if (typeof value === "number") {
+    if (!Number.isFinite(value) || value === CSV_MISSING_NUMBER) {
+      return "";
+    }
+    return String(value);
+  }
+  const text = String(value).trim();
+  if (!text) {
+    return "";
+  }
+  if (isPlainCsvNumberText(text)) {
+    const numeric = Number(text);
+    if (!Number.isFinite(numeric) || numeric === CSV_MISSING_NUMBER) {
+      return "";
+    }
+    return escapeCsvField(text);
+  }
+  return escapeCsvField(text, true);
+}
+
+function telemetryCsvColumns(payload) {
+  const rows = Array.isArray(payload?.rows) ? payload.rows : [];
+  const metrics = Array.isArray(payload?.metrics) ? payload.metrics : [];
+  const columns = [];
+  const seen = new Set();
+
+  metrics.forEach((metric) => {
+    const key = metric?.key;
+    if (!key || seen.has(key)) {
+      return;
+    }
+    seen.add(key);
+    const label = metric.label || key;
+    const unit = metric.unit ? unitLabel(metric.unit) : "";
+    columns.push({ key, header: unit ? `${label} (${unit})` : label });
+  });
+
+  rows.forEach((row) => {
+    const derived = row?.derived;
+    if (!derived || typeof derived !== "object") {
+      return;
+    }
+    Object.keys(derived).forEach((key) => {
+      if (!key || seen.has(key)) {
+        return;
+      }
+      seen.add(key);
+      columns.push({ key, header: key });
+    });
+  });
+
+  return columns;
+}
+
+function buildTelemetryCsv(payload) {
+  const rows = Array.isArray(payload?.rows) ? payload.rows : [];
+  const metadata = payload?.metadata || {};
+  const columns = telemetryCsvColumns(payload);
+  const header = [...CSV_BASE_HEADERS, ...columns.map((column) => column.header)];
+  const lines = [header.map((field) => escapeCsvField(field)).join(",")];
+
+  rows.forEach((row) => {
+    const stationId = row?.thing_name || metadata.station || "";
+    const stationName = row?.station_label || metadata.station_label || "";
+    const fields = [
+      escapeCsvField(stationId, true),
+      escapeCsvField(stationName, true),
+      escapeCsvField(row?.event_timestamp_utc, true),
+      escapeCsvField(row?.ingest_timestamp_utc, true),
+      ...columns.map((column) => formatCsvMetricCell(row?.derived?.[column.key])),
+    ];
+    lines.push(fields.join(","));
+  });
+
+  return `${lines.join("\r\n")}\r\n`;
+}
+
+function csvFilenamePart(value, fallback = "") {
+  const normalized = String(value ?? "")
+    .trim()
+    .replace(/[^A-Za-z0-9._-]+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^[-._]+|[-._]+$/g, "");
+  return normalized || fallback;
+}
+
+function csvDateSegment(value, fallbackValue) {
+  for (const candidate of [value, fallbackValue]) {
+    const match = /^(\d{4}-\d{2}-\d{2})/.exec(String(candidate || ""));
+    if (match) {
+      return match[1];
+    }
+  }
+  return "unknown";
+}
+
+function buildDownloadFilename(payload = state.payload) {
+  const metadata = payload?.metadata || {};
+  const rows = Array.isArray(payload?.rows) ? payload.rows : [];
+  const stationSlug = csvFilenamePart(
+    metadata.station_label || metadata.station || rows[0]?.station_label || rows[0]?.thing_name,
+    "station"
+  );
+  const startSegment = csvDateSegment(
+    metadata.requested_start_timestamp_utc,
+    rows[0]?.event_timestamp_utc
+  );
+  const endSegment = csvDateSegment(
+    metadata.requested_end_timestamp_utc,
+    rows[rows.length - 1]?.event_timestamp_utc
+  );
+  const resolutionSegment = csvFilenamePart(
+    metadata.applied_resolution || state.controls.chartAverage || DEFAULT_RESOLUTION,
+    DEFAULT_RESOLUTION
+  );
+  return `RMBL_${stationSlug}_${startSegment}_${endSegment}_${resolutionSegment}.csv`;
+}
+
+function downloadCsvAvailability() {
+  if (state.requestInFlight || state.filterLoadTimerId !== null) {
+    return { enabled: false, reason: "Loading telemetry for the current selection..." };
+  }
+  const validationError = customRangeValidationMessage();
+  if (validationError) {
+    return { enabled: false, reason: validationError };
+  }
+  if (rateLimitRemainingMs() > 0) {
+    return { enabled: false, reason: "CSV download is unavailable while the API rate limit is active." };
+  }
+  if (!state.payload) {
+    return {
+      enabled: false,
+      reason: state.lastTelemetryFailed
+        ? "The latest telemetry request failed. CSV download is unavailable."
+        : "Load telemetry to enable the CSV download.",
+    };
+  }
+  if (state.lastTelemetryFailed) {
+    return {
+      enabled: false,
+      reason: "The latest telemetry request failed. CSV download will return after a successful refresh.",
+    };
+  }
+  if (!payloadMatchesCurrentTelemetrySelection(state.payload)) {
+    return {
+      enabled: false,
+      reason: "The loaded telemetry does not match the current selection yet.",
+    };
+  }
+  const rows = Array.isArray(state.payload.rows) ? state.payload.rows : [];
+  if (!rows.length) {
+    return {
+      enabled: false,
+      reason: "No telemetry rows are available for the current selection.",
+    };
+  }
+  return {
+    enabled: true,
+    reason: "",
+    payload: state.payload,
+    filename: buildDownloadFilename(state.payload),
+  };
+}
+
+function downloadStatusText(availability) {
+  if (!availability.enabled) {
+    return availability.reason;
+  }
+  const metadata = availability.payload.metadata || {};
+  const rows = availability.payload.rows || [];
+  const resolutionKey = metadata.applied_resolution || DEFAULT_RESOLUTION;
+  const resolutionLabel = RESOLUTION_LABELS[resolutionKey] || resolutionKey;
+  const rowLabel = `${rows.length} row${rows.length === 1 ? "" : "s"}`;
+  const stationLabel = metadata.station_label || metadata.station || "the selected station";
+  let text = `Ready to export ${rowLabel} for ${stationLabel} at ${resolutionLabel} resolution (${availability.filename}).`;
+  const warnings = Array.isArray(metadata.warnings)
+    ? metadata.warnings.filter((warning) => typeof warning === "string" && warning)
+    : [];
+  if (warnings.length) {
+    text += ` Warning: ${warnings.join(" ")}`;
+  }
+  return text;
+}
+
+function updateDownloadState() {
+  const availability = downloadCsvAvailability();
+  const link = elements.downloadCsvLink;
+  if (link) {
+    const disabled = !availability.enabled;
+    link.disabled = disabled;
+    link.classList?.toggle?.("is-disabled", disabled);
+    link.classList?.toggle?.("is-ready", !disabled);
+    if (typeof link.setAttribute === "function") {
+      link.setAttribute("aria-disabled", String(disabled));
+      if (disabled) {
+        link.removeAttribute?.("download");
+        link.setAttribute("tabindex", "-1");
+      } else {
+        link.removeAttribute?.("tabindex");
+        link.setAttribute("download", availability.filename);
+      }
+    }
+    link.download = disabled ? "" : availability.filename;
+  }
+  if (elements.downloadCsvStatus) {
+    elements.downloadCsvStatus.textContent = downloadStatusText(availability);
+  }
+  return availability;
+}
+
+function handleDownloadCsvClick(event) {
+  event?.preventDefault?.();
+  const availability = downloadCsvAvailability();
+  if (!availability.enabled) {
+    updateDownloadState();
+    return false;
+  }
+  const csvText = buildTelemetryCsv(availability.payload);
+  const filename = buildDownloadFilename(availability.payload);
+  const blob = new Blob([csvText], { type: "text/csv;charset=utf-8" });
+  const objectUrl = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = objectUrl;
+  anchor.download = filename;
+  if (anchor.style) {
+    anchor.style.display = "none";
+  }
+  try {
+    document.body?.appendChild?.(anchor);
+    anchor.click?.();
+  } finally {
+    anchor.remove?.();
+    URL.revokeObjectURL(objectUrl);
+  }
+  return true;
 }
 
 function utcDateToIsoString(date) {
@@ -1444,6 +1715,7 @@ function rateLimitMessage(seconds) {
 function reportRateLimit(seconds) {
   const boundedSeconds = clampRetryAfterSeconds(seconds);
   state.rateLimitedUntil = Date.now() + boundedSeconds * 1000;
+  state.lastTelemetryFailed = true;
   setConnectionStatus("is-warning", "Rate limited");
   updateStatusBar([{ level: "is-warning", text: rateLimitMessage(boundedSeconds) }]);
   renderNextPollIndicator();
@@ -1474,6 +1746,7 @@ function abortActiveTelemetryRequest() {
   if (!request) {
     state.requestInFlight = false;
     updateManualRefreshButtonState();
+    updateDownloadState();
     return;
   }
   state.activeTelemetryRequest = null;
@@ -1484,6 +1757,7 @@ function abortActiveTelemetryRequest() {
     // Ignore abort failures from synthetic or already-completed requests.
   }
   updateManualRefreshButtonState();
+  updateDownloadState();
 }
 
 function startTelemetryRequest(selectionKey) {
@@ -1496,6 +1770,7 @@ function startTelemetryRequest(selectionKey) {
   state.activeTelemetryRequest = request;
   state.requestInFlight = true;
   updateManualRefreshButtonState();
+  updateDownloadState();
   return request;
 }
 
@@ -1659,11 +1934,13 @@ function scheduleFilterLoad() {
   resetWindRoseForSelection();
   clearPollingTimers();
   state.nextRefreshAt = null;
+  state.lastTelemetryFailed = false;
   state.filterLoadTimerId = window.setTimeout(() => {
     state.filterLoadTimerId = null;
     loadTelemetry({ preserveMessages: true, source: "filter", replaceActive: true });
   }, FILTER_CHANGE_DEBOUNCE_MS);
   renderNextPollIndicator();
+  updateDownloadState();
 }
 
 function clearWindRoseChart(message) {
@@ -1862,7 +2139,9 @@ async function loadTelemetry({ preserveMessages = false, source = "manual", repl
     setConnectionStatus("is-error", "Error");
     updateStatusBar([{ level: "is-error", text: customValidationError }]);
     clearWindRoseChart("Wind rose unavailable while the selection is invalid.");
+    state.lastTelemetryFailed = true;
     renderNextPollIndicator();
+    updateDownloadState();
     return false;
   }
 
@@ -1880,8 +2159,10 @@ async function loadTelemetry({ preserveMessages = false, source = "manual", repl
     if (elements.weatherWindRoseChart?.classList.contains("is-hidden")) {
       clearWindRoseChart("Wind rose unavailable while telemetry is rate limited.");
     }
+    state.lastTelemetryFailed = true;
     scheduleNextPoll();
     renderNextPollIndicator();
+    updateDownloadState();
     return false;
   }
 
@@ -1927,6 +2208,7 @@ async function loadTelemetry({ preserveMessages = false, source = "manual", repl
 
     updateStationOptions(payload);
     state.payload = payload;
+    state.lastTelemetryFailed = false;
     const metadata = payload.metadata || {};
     state.controls.chartAverage = metadata.applied_resolution || state.controls.chartAverage;
     elements.chartAverageInput.value = state.controls.chartAverage;
@@ -1950,12 +2232,14 @@ async function loadTelemetry({ preserveMessages = false, source = "manual", repl
     setConnectionStatus("is-error", "Error");
     updateStatusBar([{ level: "is-error", text: error.message || "Unknown error while loading telemetry." }]);
     clearWindRoseChart("Wind rose unavailable while telemetry is failing.");
+    state.lastTelemetryFailed = true;
     return false;
   } finally {
     if (isCurrentTelemetryRequest(request)) {
       state.activeTelemetryRequest = null;
       state.requestInFlight = false;
       updateManualRefreshButtonState();
+      updateDownloadState();
       scheduleNextPoll();
     }
   }
@@ -2105,6 +2389,10 @@ function initializeEvents() {
   elements.weatherJumpInput.addEventListener("change", handleJumpSelection);
   elements.fullJumpInput.addEventListener("change", handleJumpSelection);
 
+  if (elements.downloadCsvLink) {
+    elements.downloadCsvLink.addEventListener("click", handleDownloadCsvClick);
+  }
+
   window.addEventListener("resize", () => {
     resizeCharts(state.activeTab);
   });
@@ -2117,6 +2405,7 @@ function initialize() {
   syncInputsFromQueryString();
   initializeEvents();
   renderNextPollIndicator();
+  updateDownloadState();
   loadTelemetry();
 }
 

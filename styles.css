@@ -296,7 +296,8 @@ main.wrap {
 .hero-status,
 .control-strip,
 .notes-panel,
-.jump-panel {
+.jump-panel,
+.download-panel {
   padding: 1.5rem;
 }
 
@@ -730,6 +731,54 @@ main.wrap {
   line-height: 1.6;
 }
 
+.download-panel {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(260px, 1fr);
+  gap: 1.25rem;
+  align-items: end;
+  margin-top: 1.5rem;
+}
+
+.download-panel-copy p:last-child {
+  margin-bottom: 0;
+}
+
+.download-panel-actions {
+  display: grid;
+  gap: 0.6rem;
+}
+
+.download-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  text-decoration: none;
+  line-height: 1.25;
+  padding: 0.65rem 14px;
+}
+
+.download-link.is-disabled,
+.download-link[aria-disabled="true"] {
+  opacity: 0.58;
+  cursor: not-allowed;
+  pointer-events: none;
+}
+
+.download-link.is-ready {
+  border-color: rgba(255, 79, 23, 0.35);
+  background: rgba(255, 249, 243, 0.98);
+}
+
+.download-status {
+  margin: 0;
+  min-height: 1.4em;
+  color: var(--muted);
+  font-size: 0.88rem;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
 .footer {
   display: grid;
   gap: 12px;
@@ -792,7 +841,8 @@ main.wrap {
 
   .controls,
   .metric-grid,
-  .custom-range-fields {
+  .custom-range-fields,
+  .download-panel {
     grid-template-columns: 1fr;
   }
 

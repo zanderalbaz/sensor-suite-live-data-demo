@@ -10,9 +10,9 @@
       href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Jost:wght@400;500;600;700&display=swap"
       rel="stylesheet"
     />
-    <link rel="stylesheet" href="styles.css?v=20261214c" />
+    <link rel="stylesheet" href="styles.css?v=20261215a" />
     <script src="https://cdn.plot.ly/plotly-2.35.2.min.js" defer></script>
-    <script src="app.js?v=20261214c" defer></script>
+    <script src="app.js?v=20261215a" defer></script>
   </head>
   <body>
     <header id="topbar">
@@ -456,6 +456,30 @@
           </header>
           <ul id="assumption-list" class="assumption-list"></ul>
         </section>
+      </section>
+
+      <section class="panel download-panel" aria-labelledby="download-panel-title">
+        <div class="download-panel-copy">
+          <p class="panel-kicker">Export</p>
+          <h2 id="download-panel-title">Current window data</h2>
+          <p class="download-panel-note">
+            Exports the loaded telemetry rows for the applied UTC date range and chart resolution. Plotly zoom and pan
+            are ignored; missing readings are exported as empty cells.
+          </p>
+        </div>
+        <div class="download-panel-actions">
+          <a
+            id="download-csv-link"
+            class="action-button download-link is-disabled"
+            href="#"
+            role="button"
+            aria-disabled="true"
+            tabindex="-1"
+          >Download current window (CSV)</a>
+          <p id="download-csv-status" class="download-status" aria-live="polite">
+            Loading telemetry for the current selection...
+          </p>
+        </div>
       </section>
 
       <footer class="footer">

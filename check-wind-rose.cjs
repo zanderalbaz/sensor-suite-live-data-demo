@@ -476,10 +476,12 @@ testCase('17b. stale wind rose data is cleared on empty or mismatched selections
   app.state.controls.station = 'rut241-station-001';
 });
 
-testCase('18. no automatic wind rose PNG request or image/blob lifecycle remains', () => {
+testCase('18. no automatic wind rose PNG request or image lifecycle remains', () => {
   assert.equal(appSource.includes('/api/windrose'), false);
-  assert.equal(appSource.includes('createObjectURL'), false);
-  assert.equal(appSource.includes('revokeObjectURL'), false);
+  assert.equal((appSource.match(/\bcreateObjectURL\b/g) || []).length, 1);
+  assert.equal((appSource.match(/\brevokeObjectURL\b/g) || []).length, 1);
+  assert.equal(appSource.includes('image/png'), false);
+  assert.equal(appSource.includes('downloadImage'), false);
   assert.equal(appSource.includes('weather-wind-rose-image'), false);
   assert.equal(appSource.includes('windRoseUrl'), false);
   assert.equal(appSource.includes('windRoseRequest'), false);
