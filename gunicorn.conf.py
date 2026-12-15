@@ -5,11 +5,13 @@ Timeout chain: the application keeps its 25-second upstream retrieval deadline,
 worker request, and Nginx waits up to 70 seconds for the upstream response.
 """
 
+import os
+
 bind = "0.0.0.0:8000"
-workers = 2
+workers = int(os.environ.get("GUNICORN_WORKERS", "2"))
 worker_class = "sync"
-threads = 1
-timeout = 60
+threads = int(os.environ.get("GUNICORN_THREADS", "1"))
+timeout = int(os.environ.get("GUNICORN_TIMEOUT", "60"))
 graceful_timeout = 30
 keepalive = 5
 worker_tmp_dir = "/tmp"

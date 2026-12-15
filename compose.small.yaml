@@ -1,0 +1,38 @@
+# Small-instance override for a 2 vCPU / 1.9 GiB EC2 host.
+#
+# Usage:
+#   docker compose -f compose.yaml -f compose.small.yaml up -d --build
+#   docker compose -f compose.yaml -f compose.prod.yaml -f compose.small.yaml up -d --build
+#
+# Inherits ports, network isolation, read-only filesystems, tmpfs, hardening,
+# logging, and deploy.resources.reservations from the baseline files. The app
+# runs one synchronous Gunicorn worker, so healthchecks tolerate a legitimate
+# long-running telemetry request (about 30 seconds) before timing out.
+services:
+  app:
+    environment:
+      GUNICORN_WORKERS: "1"
+      GUNICORN_THREADS: "1"
+      GUNICORN_TIMEOUT: "60"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=40).read()"
+      interval: 60s
+      timeout: 45s
+      start_period: 15s
+      retries: 3
+    deploy:
+      resources:
+        limits:
+          cpus: "1.5"
+          memory: 1024M
+
+  proxy:
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 64M
